@@ -82,50 +82,35 @@ services:
 	}
 }
 
-func TestPrepareWorktree(t *testing.T) {
-	base := t.TempDir()
-	worktree := filepath.Join(base, ".claude", "worktrees", "b2b-case")
-	if err := os.MkdirAll(worktree, 0755); err != nil {
-		t.Fatal(err)
-	}
-	src := []byte("name: mystore\nphp: \"8.3\"\ndomains:\n  - host: mystore.localhost\nservices:\n  mysql: \"8.0\"\n")
-	if err := os.WriteFile(filepath.Join(worktree, config.ConfigFileName), src, 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := prepareWorktree(base, "b2b-case")
-	if err != nil {
-		t.Fatalf("prepareWorktree: %v", err)
-	}
-	if got != worktree {
-		t.Errorf("worktree path = %q, want %q", got, worktree)
+func TestResolveWorktreePath(t *testing.T) {
+	boxes := t.TempDir()
+	mainRoot := filepath.Join(boxes, "mystore")
+	managed := filepath.Join(boxes, "worktrees", "mystore-b2b-case")
+	claude := filepath.Join(mainRoot, ".claude", "worktrees", "qa")
+	for _, dir := range []string{managed, claude} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	cfg, err := config.LoadFromPath(worktree)
-	if err != nil {
-		t.Fatalf("LoadFromPath: %v", err)
+	tests := []struct {
+		name    string
+		want    string
+		wantErr bool
+	}{
+		{"b2b-case", managed, false},
+		{"qa", claude, false},
+		{"does-not-exist", "", true},
 	}
-	if cfg.Name != "mystore.b2b-case" {
-		t.Errorf("name = %q, want %q", cfg.Name, "mystore.b2b-case")
-	}
-	if cfg.Domains[0].Host != "mystore.b2b-case.localhost" {
-		t.Errorf("host = %q, want %q", cfg.Domains[0].Host, "mystore.b2b-case.localhost")
-	}
-
-	// Re-running is idempotent: the override is derived from .magebox.yaml each time.
-	if _, err := prepareWorktree(base, "b2b-case"); err != nil {
-		t.Fatalf("second prepareWorktree: %v", err)
-	}
-	cfg2, err := config.LoadFromPath(worktree)
-	if err != nil {
-		t.Fatalf("LoadFromPath after rerun: %v", err)
-	}
-	if cfg2.Name != "mystore.b2b-case" {
-		t.Errorf("name after rerun = %q, want %q", cfg2.Name, "mystore.b2b-case")
-	}
-
-	// A missing worktree is reported as an error.
-	if _, err := prepareWorktree(base, "does-not-exist"); err == nil {
-		t.Error("expected error for missing worktree")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolveWorktreePath(mainRoot, tt.name)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("path = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

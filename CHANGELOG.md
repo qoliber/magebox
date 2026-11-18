@@ -5,6 +5,20 @@ All notable changes to MageBox will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`magebox worktree create/list/remove`** - One command creates a git worktree in `../worktrees/<project>-<name>` and sets it up as a fully isolated project. MageBox writes its own domains, copies dependencies from the main project as copy-on-write clones, and copies `env.php` with its own database name, cache prefix and search index prefix. It also copies the main project's database with rewritten base URLs, then runs `setup:upgrade` and the search reindex when they are needed. `remove` stops the worktree project and drops its database and search indexes. Every step checks the current state first, so running `create` again repairs a partially set-up worktree.
+
+### Changed
+
+- **`magebox open <worktree>` Sets Up the Whole Worktree** - Previously it only wrote `.magebox.local.yaml`, which left a worktree without dependencies, with an empty database and with a search index prefix shared with other projects. It now runs the same setup as `magebox worktree create`. It finds worktrees in `../worktrees/<project>-<name>` as well as in `.claude/worktrees/<name>`.
+
+### Fixed
+
+- **Database Names No Longer Contain Dots** - Worktree projects are named `<project>.<worktree>`, so their database was called `mystore.b2b_case`. Dots are now replaced with underscores like hyphens, giving `mystore_b2b_case`. A database created by an earlier `magebox open <worktree>` keeps its old name and can be dropped.
+
 ## [2.2.2] - 2026-11-16
 
 ### Added

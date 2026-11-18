@@ -393,10 +393,11 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// DatabaseName returns the sanitized database name
-// MySQL doesn't handle hyphens well in database names, so we replace them with underscores
+// DatabaseName returns the sanitized database name.
+// Hyphens and dots (worktree projects are named "<project>.<worktree>") are
+// replaced with underscores, as they need quoting in MySQL identifiers.
 func (c *Config) DatabaseName() string {
-	return strings.ReplaceAll(c.Name, "-", "_")
+	return strings.NewReplacer("-", "_", ".", "_").Replace(c.Name)
 }
 
 // ValidationError represents a configuration validation error
