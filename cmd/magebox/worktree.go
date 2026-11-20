@@ -44,8 +44,9 @@ var worktreeCreateCmd = &cobra.Command{
 		"  - derives .magebox.local.yaml: project name <name>.<worktree>, hosts with .<worktree> before the TLD\n" +
 		"  - clones vendor/, node_modules/, pub/media and auth.json from the main project (copy-on-write where supported)\n" +
 		"  - runs composer install only when composer.lock differs from the main project\n" +
-		"  - copies app/etc/env.php with its own database name, cache id_prefix and search index prefix\n" +
-		"  - copies the main project's database and rewrites base URLs to the worktree hosts\n" +
+		"  - copies app/etc/env.php with its own database name, cache id_prefix, search index prefix and the\n" +
+		"    base URLs of the worktree hosts (env.php takes precedence over the database)\n" +
+		"  - copies the main project's database unchanged\n" +
 		"  - runs setup:upgrade when needed and builds the search index, then opens the shop\n\n" +
 		"Every step checks the current state first, so running the command again repairs a partially set-up worktree.",
 	Args: cobra.RangeArgs(1, 2),
@@ -192,22 +193,40 @@ func sqlString(s string) string {
 	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
 }
 
-// baseURLRewriteSQL returns the statements that point the base URLs and cookie
-// domains in core_config_data at the worktree hosts. Applying them twice is a
-// no-op, since the rewritten values no longer contain the original hosts.
-func baseURLRewriteSQL(pairs []hostPair) string {
-	var stmts []string
-	for _, p := range pairs {
-		stmts = append(stmts,
-			fmt.Sprintf("UPDATE core_config_data SET value = REPLACE(value, %s, %s) WHERE path LIKE 'web/%%'",
-				sqlString("//"+p.Old+"/"), sqlString("//"+p.New+"/")),
-			fmt.Sprintf("UPDATE core_config_data SET value = %s WHERE path = 'web/cookie/cookie_domain' AND value = %s",
-				sqlString(p.New), sqlString(p.Old)),
-			fmt.Sprintf("UPDATE core_config_data SET value = %s WHERE path = 'web/cookie/cookie_domain' AND value = %s",
-				sqlString("."+p.New), sqlString("."+p.Old)),
-		)
+// scopeURL is the base URL a worktree domain gets in one Magento config scope.
+type scopeURL struct {
+	Scope string `json:"scope"` // "default", "websites" or "stores"
+	Code  string `json:"code"`
+	URL   string `json:"url"`
+}
+
+// worktreeBaseURLs returns the base URL for every domain of the worktree, in
+// the config scope the domain serves: its store or website when it sets a
+// store_code, the default scope otherwise. Written to env.php, these take
+// precedence over any base URL in the (copied) database.
+func worktreeBaseURLs(cfg *config.Config) []scopeURL {
+	seen := make(map[string]bool)
+	var urls []scopeURL
+	for _, d := range cfg.Domains {
+		scope, code := "default", ""
+		if d.StoreCode != "" {
+			scope, code = "stores", d.StoreCode
+			if d.GetStoreType() == "website" {
+				scope = "websites"
+			}
+		}
+		key := scope + "/" + code
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		scheme := "https"
+		if !d.IsSSLEnabled() {
+			scheme = "http"
+		}
+		urls = append(urls, scopeURL{Scope: scope, Code: code, URL: scheme + "://" + d.Host + "/"})
 	}
-	return strings.Join(stmts, ";\n") + ";"
+	return urls
 }
 
 // envPatchScript rewrites a Magento env.php for a worktree. It reads its
@@ -239,6 +258,19 @@ if (!$found) {
     $search['opensearch_index_prefix'] = $args['index_prefix'];
 }
 $env['system']['default']['catalog']['search'] = $search;
+foreach ($args['base_urls'] as $u) {
+    if ($u['scope'] === 'default') {
+        $node = &$env['system']['default'];
+    } else {
+        $node = &$env['system'][$u['scope']][$u['code']];
+    }
+    foreach (['unsecure', 'secure'] as $type) {
+        $node['web'][$type]['base_url'] = $u['url'];
+        $node['web'][$type]['base_link_url'] = '{{' . $type . '_base_url}}';
+    }
+    $node['web']['cookie']['cookie_domain'] = '';
+    unset($node);
+}
 $hosts = $args['hosts'];
 array_walk_recursive($env, function (&$value) use ($hosts) {
     if (!is_string($value)) {
@@ -267,6 +299,7 @@ type envPatch struct {
 	CachePrefix string     `json:"cache_prefix"`
 	IndexPrefix string     `json:"index_prefix"`
 	Hosts       []hostPair `json:"hosts"`
+	BaseURLs    []scopeURL `json:"base_urls"`
 }
 
 // runPHPScript runs a PHP script with a JSON argument file and returns its output.
@@ -449,7 +482,13 @@ func (s *worktreeSetup) bringUp(open bool) error {
 		s.ensureEnvPHP(phpBin, wtCfg, pairs)
 	}
 
-	dbOK := s.ensureDatabaseCopy(phpBin, wtCfg, pairs)
+	markerDir := filepath.Join(p.MageBoxDir(), "worktrees")
+	dbOK, err := s.ensureDatabaseCopy(phpBin, wtCfg, markerDir)
+	if err != nil {
+		cli.PrintError("%v", err)
+		cli.PrintInfo("Fix the cause and run the command again; the incomplete copy is removed first")
+		return fmt.Errorf("worktree %s is not ready", s.Name)
+	}
 
 	if dbOK && wtCfg.IsMagento() {
 		s.ensureSchemaUpToDate(phpBin)
@@ -679,12 +718,14 @@ func (s *worktreeSetup) ensureEnvPHP(phpBin string, wtCfg *config.Config, pairs 
 		CachePrefix: worktreeCachePrefix(dbName),
 		IndexPrefix: worktreeIndexPrefix(dbName),
 		Hosts:       pairs,
+		BaseURLs:    worktreeBaseURLs(wtCfg),
 	})
 	if err != nil {
 		cli.PrintWarning("Could not write app/etc/env.php: %v", err)
 		return false
 	}
-	cli.PrintSuccess("Wrote app/etc/env.php (database %s, index prefix %s)", dbName, worktreeIndexPrefix(dbName))
+	cli.PrintSuccess("Wrote app/etc/env.php (database %s, index prefix %s, base URLs for %d domains)",
+		dbName, worktreeIndexPrefix(dbName), len(wtCfg.Domains))
 	return true
 }
 
@@ -718,11 +759,17 @@ func filterPasswordWarning(s string) string {
 }
 
 // ensureDatabaseCopy copies the main project's database into the worktree's
-// database when that one has no tables yet, then rewrites the base URLs.
-func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, pairs []hostPair) bool {
+// database when that one has no tables yet. The copy is not modified: every
+// worktree-specific setting lives in env.php, which takes precedence.
+//
+// A marker file in markerDir exists while a copy is in progress. If it is still
+// there on the next run, the copy failed or was interrupted: the incomplete
+// database is dropped and copied again. It returns false, without an error,
+// when the project has no database to copy.
+func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, markerDir string) (bool, error) {
 	db, err := getDbInfo(wtCfg)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	target := wtCfg.DatabaseName()
 
@@ -731,33 +778,62 @@ func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, 
 		source = s.MainCfg.DatabaseName()
 	}
 	if source == target {
-		cli.PrintError("Worktree database %s is the main project's database, refusing to copy", target)
-		return false
+		return false, fmt.Errorf("worktree database %s is the main project's database, refusing to copy", target)
+	}
+
+	marker := filepath.Join(markerDir, target+".copying")
+	if _, err := os.Stat(marker); err == nil {
+		cli.PrintWarning("The previous copy into %s did not finish, dropping it", target)
+		if _, err := mysqlExec(db, "", fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", target)); err != nil {
+			return false, fmt.Errorf("dropping incomplete database %s: %w", target, err)
+		}
 	}
 
 	count, err := mysqlExec(db, "", fmt.Sprintf(
 		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = %s", sqlString(target)))
 	if err != nil {
-		cli.PrintWarning("Could not inspect database %s: %v", target, err)
-		return false
+		return false, fmt.Errorf("inspecting database %s: %w", target, err)
 	}
-
 	if count != "0" {
+		_ = os.Remove(marker)
 		cli.PrintInfo("Database %s already has data, not copying", target)
-	} else if err := copyDatabase(db, source, target); err != nil {
-		cli.PrintError("Copying database %s to %s failed: %v", source, target, err)
-		return false
+		return true, nil
 	}
 
-	if len(pairs) > 0 {
-		if _, err := mysqlExec(db, target, baseURLRewriteSQL(pairs)); err != nil {
-			// Not a Magento schema (yet), or no core_config_data: nothing to rewrite.
-			cli.PrintWarning("Could not rewrite base URLs: %v", err)
-		} else {
-			cli.PrintSuccess("Base URLs point to the worktree hosts")
-		}
+	if err := os.MkdirAll(markerDir, 0755); err != nil {
+		return false, err
 	}
-	return true
+	if err := os.WriteFile(marker, []byte(source+"\n"), 0644); err != nil {
+		return false, err
+	}
+	if err := copyDatabase(db, source, target); err != nil {
+		if _, dropErr := mysqlExec(db, "", fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", target)); dropErr == nil {
+			_ = os.Remove(marker)
+		}
+		return false, fmt.Errorf("copying database %s to %s failed: %w", source, target, err)
+	}
+	_ = os.Remove(marker)
+	return true, nil
+}
+
+// tailBuffer keeps the last bytes written to it.
+type tailBuffer struct {
+	buf []byte
+	max int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.max {
+		t.buf = append([]byte(nil), t.buf[len(t.buf)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+// dumpCompleted reports whether a mysqldump stream ended normally: mysqldump
+// writes "-- Dump completed" as its last line.
+func dumpCompleted(tail []byte) bool {
+	return bytes.Contains(tail, []byte("-- Dump completed"))
 }
 
 // copyDatabase streams a dump of source into target inside the database container.
@@ -770,7 +846,10 @@ func copyDatabase(db *dbInfo, source, target string) error {
 	cli.PrintInfo("Copying database %s to %s...", source, target)
 	pw := "-p" + docker.DefaultDBRootPassword
 	dump := exec.Command("docker", "exec", db.ContainerName, db.dumpBin(), "-uroot", pw,
-		"--single-transaction", "--quick", "--no-tablespaces", "--routines", "--triggers", source)
+		"--single-transaction", "--quick", "--no-tablespaces", "--routines", "--triggers",
+		// Skip tables that cannot be dumped (e.g. orphaned in the data dictionary)
+		// instead of aborting the whole copy; they are reported below.
+		"--force", source)
 	restore := exec.Command("docker", "exec", "-i", db.ContainerName, db.clientBin(), "-uroot", pw, target)
 
 	var dumpErr, restoreErr bytes.Buffer
@@ -782,7 +861,8 @@ func copyDatabase(db *dbInfo, source, target string) error {
 		return err
 	}
 	bar := progress.NewBar("Copying")
-	restore.Stdin = progress.NewReader(bufio.NewReaderSize(stdout, 1<<20), 0, bar.Update)
+	tail := &tailBuffer{max: 512}
+	restore.Stdin = progress.NewReader(io.TeeReader(bufio.NewReaderSize(stdout, 1<<20), tail), 0, bar.Update)
 
 	if err := dump.Start(); err != nil {
 		return err
@@ -800,7 +880,15 @@ func copyDatabase(db *dbInfo, source, target string) error {
 		return fmt.Errorf("import: %v %s", runErr, filterPasswordWarning(restoreErr.String()))
 	}
 	if waitErr != nil {
-		return fmt.Errorf("dump: %v %s", waitErr, filterPasswordWarning(dumpErr.String()))
+		if !dumpCompleted(tail.buf) {
+			return fmt.Errorf("dump: %v %s", waitErr, filterPasswordWarning(dumpErr.String()))
+		}
+		// --force: the dump finished, but some tables could not be dumped.
+		for _, line := range strings.Split(filterPasswordWarning(dumpErr.String()), "\n") {
+			if line != "" {
+				cli.PrintWarning("Skipped: %s", line)
+			}
+		}
 	}
 	cli.PrintSuccess("Database copied in %s", time.Since(start).Round(time.Second))
 	return nil

@@ -83,16 +83,22 @@ func TestWorktreeCachePrefix(t *testing.T) {
 	}
 }
 
-func TestBaseURLRewriteSQL(t *testing.T) {
-	got := baseURLRewriteSQL([]hostPair{{Old: "shop.test", New: "shop.qa.test"}})
-	for _, want := range []string{
-		"REPLACE(value, '//shop.test/', '//shop.qa.test/') WHERE path LIKE 'web/%'",
-		"SET value = 'shop.qa.test' WHERE path = 'web/cookie/cookie_domain' AND value = 'shop.test'",
-		"SET value = '.shop.qa.test' WHERE path = 'web/cookie/cookie_domain' AND value = '.shop.test'",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("SQL missing %q:\n%s", want, got)
-		}
+func TestWorktreeBaseURLs(t *testing.T) {
+	noSSL := false
+	cfg := &config.Config{Domains: []config.Domain{
+		{Host: "shop.qa.test"},
+		{Host: "shop-nl.qa.test", StoreCode: "nl_store"},
+		{Host: "b2b.qa.test", StoreCode: "b2b", StoreType: "website", SSL: &noSSL},
+		{Host: "www.shop.qa.test"}, // second default-scope host: first one wins
+	}}
+	got := worktreeBaseURLs(cfg)
+	want := []scopeURL{
+		{Scope: "default", URL: "https://shop.qa.test/"},
+		{Scope: "stores", Code: "nl_store", URL: "https://shop-nl.qa.test/"},
+		{Scope: "websites", Code: "b2b", URL: "http://b2b.qa.test/"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("worktreeBaseURLs = %#v, want %#v", got, want)
 	}
 }
 
@@ -252,6 +258,10 @@ return [
 		CachePrefix: "q1_",
 		IndexPrefix: "mystore_qa",
 		Hosts:       []hostPair{{Old: "shop.test", New: "shop.qa.test"}},
+		BaseURLs: []scopeURL{
+			{Scope: "default", URL: "https://shop.qa.test/"},
+			{Scope: "stores", Code: "nl_store", URL: "https://nl.shop.qa.test/"},
+		},
 	}
 	if _, err := runPHPScript(phpBin, envPatchScript, patch); err != nil {
 		t.Fatalf("patch: %v", err)
@@ -274,6 +284,10 @@ echo json_encode([
     $e['system']['default']['web']['unsecure']['base_url'],
     $e['system']['default']['web']['cookie']['cookie_domain'],
     $e['system']['default']['catalog']['search']['opensearch_index_prefix'],
+    $e['system']['default']['web']['secure']['base_url'],
+    $e['system']['default']['web']['secure']['base_link_url'],
+    $e['system']['stores']['nl_store']['web']['unsecure']['base_url'],
+    $e['system']['stores']['nl_store']['web']['cookie']['cookie_domain'],
 ]);
 `
 	checkPath := filepath.Join(dir, "check.php")
@@ -284,12 +298,28 @@ echo json_encode([
 	if err != nil {
 		t.Fatalf("check: %v", err)
 	}
-	want := `["secret","mystore_qa","q1_","q1_",["shop.qa.test","shopping.test"],"https:\/\/shop.qa.test\/",".shop.qa.test","mystore_qa"]`
+	want := `["secret","mystore_qa","q1_","q1_",["shop.qa.test","shopping.test"],"https:\/\/shop.qa.test\/","","mystore_qa",` +
+		`"https:\/\/shop.qa.test\/","{{secure_base_url}}","https:\/\/nl.shop.qa.test\/",""]`
 	if string(out) != want {
 		t.Errorf("patched env.php:\n got %s\nwant %s", out, want)
 	}
 
 	if name := envDatabaseName(phpBin, target); name != "mystore_qa" {
 		t.Errorf("envDatabaseName = %q, want mystore_qa", name)
+	}
+}
+
+func TestTailBufferAndDumpCompleted(t *testing.T) {
+	tail := &tailBuffer{max: 32}
+	_, _ = tail.Write([]byte(strings.Repeat("INSERT INTO x VALUES (1);\n", 100)))
+	if dumpCompleted(tail.buf) {
+		t.Error("truncated dump reported as completed")
+	}
+	_, _ = tail.Write([]byte("-- Dump completed on 2026-11-20\n"))
+	if len(tail.buf) > 32 {
+		t.Errorf("tail holds %d bytes, want at most 32", len(tail.buf))
+	}
+	if !dumpCompleted(tail.buf) {
+		t.Error("completed dump not detected")
 	}
 }

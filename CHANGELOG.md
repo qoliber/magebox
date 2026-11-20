@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`magebox worktree create/list/remove`** - One command creates a git worktree in `../worktrees/<project>-<name>` and sets it up as a fully isolated project. MageBox writes its own domains, copies dependencies from the main project as copy-on-write clones, and copies `env.php` with its own database name, cache prefix and search index prefix. It also copies the main project's database with rewritten base URLs, then runs `setup:upgrade` and the search reindex when they are needed. `remove` stops the worktree project and drops its database and search indexes. Every step checks the current state first, so running `create` again repairs a partially set-up worktree.
+- **`magebox worktree create/list/remove`** - One command creates a git worktree in `../worktrees/<project>-<name>` and sets it up as a fully isolated project. MageBox writes its own domains, copies dependencies from the main project as copy-on-write clones, and copies `env.php` with its own database name, cache prefix, search index prefix and the base URLs of the worktree hosts, per store or website scope. It copies the main project's database unchanged, because `env.php` takes precedence over it. A failed or interrupted copy is dropped and redone on the next run. It then runs `setup:upgrade` and the search reindex when they are needed. `remove` stops the worktree project and drops its database and search indexes. Every step checks the current state first, so running `create` again repairs a partially set-up worktree.
 
 ### Changed
 
