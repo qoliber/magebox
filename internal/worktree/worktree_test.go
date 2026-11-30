@@ -463,6 +463,7 @@ return [
         'page_cache' => ['id_prefix' => 'abc_'],
     ]],
     'downloadable_domains' => ['shop.test', 'shopping.test'],
+    'queue' => ['amqp' => ['host' => '127.0.0.1', 'port' => '5672', 'user' => 'guest', 'password' => 'guest']],
     'system' => ['default' => [
         'web' => [
             'unsecure' => ['base_url' => 'https://shop.test/', 'base_media_url' => 'https://cdn.shop.test/media/'],
@@ -479,6 +480,7 @@ return [
 		DBName:      "mystore_qa",
 		CachePrefix: "q1_",
 		IndexPrefix: "mystore_qa",
+		AMQPVhost:   "mystore_qa",
 		Hosts:       []HostPair{{Old: "shop.test", New: "shop.qa.test"}},
 		BaseURLs: []ScopeURL{
 			{Scope: "default", URL: "https://shop.qa.test/"},
@@ -518,6 +520,8 @@ echo json_encode([
     $d['admin']['url']['use_custom'],
     $e['system']['stores']['nl_store']['web']['unsecure']['base_url'],
     $e['system']['stores']['nl_store']['web']['cookie']['cookie_domain'],
+    $e['queue']['amqp']['virtualhost'],
+    $e['queue']['amqp']['host'],
 ]);
 `)
 	out, err := exec.Command(phpBin, checkPath, target).Output()
@@ -525,7 +529,7 @@ echo json_encode([
 		t.Fatalf("check: %v", err)
 	}
 	want := `["secret","mystore_qa","q1_","q1_",["shop.qa.test","shopping.test"],"https:\/\/shop.qa.test\/","","","","mystore_qa",` +
-		`"https:\/\/shop.qa.test\/","{{secure_base_url}}","0","https:\/\/nl.shop.qa.test\/",""]`
+		`"https:\/\/shop.qa.test\/","{{secure_base_url}}","0","https:\/\/nl.shop.qa.test\/","","mystore_qa","127.0.0.1"]`
 	if string(out) != want {
 		t.Errorf("patched env.php:\n got %s\nwant %s", out, want)
 	}

@@ -220,6 +220,8 @@ func (s *worktreeSetup) bringUp(open bool) error {
 		cli.PrintSuccess("Project %s started", cli.Highlight(wtCfg.Name))
 	}
 
+	s.ensureRabbitMQ(wtCfg)
+
 	if !envReady {
 		// No env.php to start from: MageBox generated one on start, give it the
 		// worktree's search index prefix too.
@@ -481,6 +483,7 @@ func (s *worktreeSetup) ensureEnvPHP(phpBin string, wtCfg *config.Config, pairs 
 		DBName:      dbName,
 		CachePrefix: worktree.CachePrefix(dbName),
 		IndexPrefix: worktree.IndexPrefix(dbName),
+		AMQPVhost:   worktreeVhost(wtCfg),
 		Hosts:       pairs,
 		BaseURLs:    worktree.BaseURLs(wtCfg.Domains),
 	})
@@ -493,6 +496,41 @@ func (s *worktreeSetup) ensureEnvPHP(phpBin string, wtCfg *config.Config, pairs 
 			dbName, worktree.IndexPrefix(dbName), len(wtCfg.Domains))
 	}
 	return true
+}
+
+// worktreeVhost returns the worktree's RabbitMQ virtual host, or "" when the
+// project does not use RabbitMQ.
+func worktreeVhost(cfg *config.Config) string {
+	if !cfg.Services.HasRabbitMQ() {
+		return ""
+	}
+	return cfg.DatabaseName()
+}
+
+// rabbitMQ returns a client for the shared RabbitMQ container's management API.
+func rabbitMQ() *worktree.RabbitMQ {
+	return &worktree.RabbitMQ{
+		BaseURL:  "http://127.0.0.1:15672",
+		User:     docker.DefaultRabbitMQUser,
+		Password: docker.DefaultRabbitMQPass,
+	}
+}
+
+// ensureRabbitMQ creates the worktree's RabbitMQ virtual host, which env.php
+// points to, so its queues are not shared with the main project.
+func (s *worktreeSetup) ensureRabbitMQ(wtCfg *config.Config) {
+	vhost := worktreeVhost(wtCfg)
+	if vhost == "" {
+		return
+	}
+	created, err := rabbitMQ().EnsureVhost(vhost)
+	if err != nil {
+		cli.PrintWarning("Could not set up RabbitMQ vhost %s: %v", vhost, err)
+		return
+	}
+	if created {
+		cli.PrintSuccess("Created RabbitMQ vhost %s", vhost)
+	}
 }
 
 // mysqlExec runs SQL in the project's database container and returns stdout.
@@ -932,6 +970,14 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 			} else if n > 0 {
 				cli.PrintSuccess("Removed %d search indexes (%s_*)", n, prefix)
 			}
+		}
+	}
+
+	if cfgErr == nil && wtCfg.Services.HasRabbitMQ() {
+		if removed, err := rabbitMQ().DeleteVhost(dbName); err != nil {
+			cli.PrintWarning("Removing RabbitMQ vhost %s: %v", dbName, err)
+		} else if removed {
+			cli.PrintSuccess("RabbitMQ vhost %s removed", dbName)
 		}
 	}
 

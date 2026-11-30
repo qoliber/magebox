@@ -98,6 +98,10 @@ if (!$found) {
     $search['opensearch_index_prefix'] = $args['index_prefix'];
 }
 $env['system']['default']['catalog']['search'] = $search;
+// Own RabbitMQ virtual host, so queues are not shared with other projects.
+if ($args['amqp_vhost'] !== '' && isset($env['queue']['amqp']) && is_array($env['queue']['amqp'])) {
+    $env['queue']['amqp']['virtualhost'] = $args['amqp_vhost'];
+}
 // A custom admin URL in the database points to another host.
 $env['system']['default']['admin']['url']['use_custom'] = '0';
 foreach ($args['base_urls'] as $u) {
@@ -149,6 +153,7 @@ type EnvPatch struct {
 	DBName      string     `json:"dbname"`
 	CachePrefix string     `json:"cache_prefix"`
 	IndexPrefix string     `json:"index_prefix"`
+	AMQPVhost   string     `json:"amqp_vhost"` // empty: leave the queue config alone
 	Hosts       []HostPair `json:"hosts"`
 	BaseURLs    []ScopeURL `json:"base_urls"`
 }
