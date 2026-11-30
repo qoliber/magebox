@@ -3,19 +3,16 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha1"
-	"encoding/hex"
-	"encoding/json"
+	"context"
+	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
-	"regexp"
-	"runtime"
-	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -26,6 +23,7 @@ import (
 	"qoliber/magebox/internal/docker"
 	"qoliber/magebox/internal/progress"
 	"qoliber/magebox/internal/project"
+	"qoliber/magebox/internal/worktree"
 )
 
 var worktreeCmd = &cobra.Command{
@@ -33,24 +31,31 @@ var worktreeCmd = &cobra.Command{
 	Short: "Run git worktrees as fully isolated MageBox projects",
 	Long: "Create, list and remove git worktrees that run as their own MageBox project, with their own " +
 		"domains, database, search indexes and Magento configuration.\n\n" +
-		"Worktrees are created in ../worktrees/<project>-<name>, relative to the main project.",
+		"Worktrees are created in .claude/worktrees/<name> inside the main project.",
 }
 
 var worktreeCreateCmd = &cobra.Command{
 	Use:   "create <name> [branch]",
 	Short: "Create a worktree and set it up as an isolated project",
-	Long: "Creates a git worktree in ../worktrees/<project>-<name> and turns it into a running, isolated copy of the project:\n\n" +
+	Long: "Creates a git worktree in .claude/worktrees/<name> and turns it into a running, isolated copy of the project:\n\n" +
 		"  - checks out [branch], or a branch named <name> (created from the current HEAD when it does not exist)\n" +
-		"  - derives .magebox.local.yaml: project name <name>.<worktree>, hosts with .<worktree> before the TLD\n" +
+		"  - derives .magebox.local.yaml: project name <name>.<worktree>, hosts with .<worktree> before the TLD,\n" +
+		"    database <database>_<worktree>\n" +
 		"  - clones vendor/, node_modules/, pub/media and auth.json from the main project (copy-on-write where supported)\n" +
-		"  - runs composer install only when composer.lock differs from the main project\n" +
+		"  - runs composer install when vendor/ does not match the worktree's composer.lock\n" +
 		"  - copies app/etc/env.php with its own database name, cache id_prefix, search index prefix and the\n" +
 		"    base URLs of the worktree hosts (env.php takes precedence over the database)\n" +
-		"  - copies the main project's database unchanged\n" +
-		"  - runs setup:upgrade when needed and builds the search index, then opens the shop\n\n" +
-		"Every step checks the current state first, so running the command again repairs a partially set-up worktree.",
-	Args: cobra.RangeArgs(1, 2),
-	RunE: runWorktreeCreate,
+		"  - copies the main project's database unchanged (--strip leaves out the data of tables you do not need)\n" +
+		"  - runs setup:upgrade and app:config:import when needed and builds the search index, then opens the shop\n\n" +
+		"Every step checks the current state first, so running the command again repairs a partially set-up worktree.\n\n" +
+		"--strip takes a comma-separated list of table patterns (* is a wildcard) and groups: " +
+		strings.Join(worktree.StripGroupNames(), ", ") + ". Stripped tables are created empty.",
+	Example: "  magebox worktree create b2b-case\n" +
+		"  magebox worktree create hotfix release/2.4\n" +
+		"  magebox worktree create qa --strip @development,mailchimp_*",
+	Args:         cobra.RangeArgs(1, 2),
+	RunE:         runWorktreeCreate,
+	SilenceUsage: true, // a failed setup step is not a usage error
 }
 
 var worktreeListCmd = &cobra.Command{
@@ -70,14 +75,15 @@ var worktreeRemoveCmd = &cobra.Command{
 }
 
 var (
-	worktreeNoOpen      bool
-	worktreeForce       bool
-	worktreeRemoveYes   bool
-	worktreeNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	worktreeNoOpen    bool
+	worktreeStrip     string
+	worktreeForce     bool
+	worktreeRemoveYes bool
 )
 
 func init() {
 	worktreeCreateCmd.Flags().BoolVar(&worktreeNoOpen, "no-open", false, "Do not open the shop in the browser")
+	worktreeCreateCmd.Flags().StringVar(&worktreeStrip, "strip", "", "Copy only the structure of these tables (patterns and @groups, comma-separated)")
 	worktreeRemoveCmd.Flags().BoolVarP(&worktreeForce, "force", "f", false, "Remove even when the worktree has uncommitted changes")
 	worktreeRemoveCmd.Flags().BoolVarP(&worktreeRemoveYes, "yes", "y", false, "Do not ask for confirmation")
 
@@ -87,342 +93,46 @@ func init() {
 	rootCmd.AddCommand(worktreeCmd)
 }
 
-// validateWorktreeName checks that name can be used as a DNS label, a directory
-// name and a branch name.
-func validateWorktreeName(name string) error {
-	if !worktreeNamePattern.MatchString(name) {
-		return fmt.Errorf("invalid worktree name %q: use lowercase letters, digits and hyphens (max 63 characters)", name)
-	}
-	return nil
-}
-
-// worktreeDir returns the directory of worktree name for the project at mainRoot:
-// <parent of mainRoot>/worktrees/<project dir name>-<name>.
-func worktreeDir(mainRoot, name string) string {
-	return filepath.Join(worktreesRoot(mainRoot), filepath.Base(mainRoot)+"-"+name)
-}
-
-// worktreesRoot returns the directory that holds all worktrees of mainRoot.
-func worktreesRoot(mainRoot string) string {
-	return filepath.Join(filepath.Dir(mainRoot), "worktrees")
-}
-
-// findMainRoot returns the root of the main working tree of the git repository
-// containing dir, so worktree commands work from the main project and from
-// inside any of its worktrees.
-func findMainRoot(dir string) (string, error) {
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
-	if err != nil {
-		return "", fmt.Errorf("%s is not inside a git repository", dir)
-	}
-	commonDir := strings.TrimSpace(string(out))
-	if filepath.Base(commonDir) != ".git" {
-		return "", fmt.Errorf("unsupported repository layout (git dir %s)", commonDir)
-	}
-	return filepath.Dir(commonDir), nil
-}
-
-// gitWorktree is one entry of `git worktree list --porcelain`.
-type gitWorktree struct {
-	Path   string
-	Branch string
-}
-
-// parseWorktreePorcelain parses the output of `git worktree list --porcelain`.
-func parseWorktreePorcelain(out string) []gitWorktree {
-	var list []gitWorktree
-	var cur *gitWorktree
-	for _, line := range strings.Split(out, "\n") {
-		switch {
-		case strings.HasPrefix(line, "worktree "):
-			list = append(list, gitWorktree{Path: strings.TrimPrefix(line, "worktree ")})
-			cur = &list[len(list)-1]
-		case cur != nil && strings.HasPrefix(line, "branch "):
-			cur.Branch = strings.TrimPrefix(strings.TrimPrefix(line, "branch "), "refs/heads/")
-		case cur != nil && line == "detached":
-			cur.Branch = "(detached)"
-		}
-	}
-	return list
-}
-
-func listGitWorktrees(mainRoot string) ([]gitWorktree, error) {
-	out, err := exec.Command("git", "-C", mainRoot, "worktree", "list", "--porcelain").Output()
-	if err != nil {
-		return nil, fmt.Errorf("git worktree list failed: %w", err)
-	}
-	return parseWorktreePorcelain(string(out)), nil
-}
-
-// hostPair maps a main project host to its worktree host.
-type hostPair struct {
-	Old string `json:"old"`
-	New string `json:"new"`
-}
-
-// worktreeHostPairs maps every host to its worktree variant. Longer hosts come
-// first so a host is never rewritten through a shorter host it contains.
-func worktreeHostPairs(hosts []string, name string) []hostPair {
-	seen := make(map[string]bool)
-	var pairs []hostPair
-	for _, h := range hosts {
-		if h == "" || seen[h] {
-			continue
-		}
-		seen[h] = true
-		pairs = append(pairs, hostPair{Old: h, New: suffixHostBeforeTLD(h, name)})
-	}
-	sort.SliceStable(pairs, func(i, j int) bool { return len(pairs[i].Old) > len(pairs[j].Old) })
-	return pairs
-}
-
-// worktreeCachePrefix returns a stable cache id_prefix for a database name, so
-// worktrees sharing Redis never read each other's cache entries.
-func worktreeCachePrefix(dbName string) string {
-	sum := sha1.Sum([]byte(dbName))
-	return hex.EncodeToString(sum[:])[:3] + "_"
-}
-
-// worktreeIndexPrefix returns the search index prefix for a worktree database.
-func worktreeIndexPrefix(dbName string) string {
-	return strings.ToLower(dbName)
-}
-
-// sqlString quotes s as a MySQL string literal.
-func sqlString(s string) string {
-	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
-}
-
-// scopeURL is the base URL a worktree domain gets in one Magento config scope.
-type scopeURL struct {
-	Scope string `json:"scope"` // "default", "websites" or "stores"
-	Code  string `json:"code"`
-	URL   string `json:"url"`
-}
-
-// worktreeBaseURLs returns the base URL for every domain of the worktree, in
-// the config scope the domain serves: its store or website when it sets a
-// store_code, the default scope otherwise. Written to env.php, these take
-// precedence over any base URL in the (copied) database.
-func worktreeBaseURLs(cfg *config.Config) []scopeURL {
-	seen := make(map[string]bool)
-	var urls []scopeURL
-	for _, d := range cfg.Domains {
-		scope, code := "default", ""
-		if d.StoreCode != "" {
-			scope, code = "stores", d.StoreCode
-			if d.GetStoreType() == "website" {
-				scope = "websites"
-			}
-		}
-		key := scope + "/" + code
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		scheme := "https"
-		if !d.IsSSLEnabled() {
-			scheme = "http"
-		}
-		urls = append(urls, scopeURL{Scope: scope, Code: code, URL: scheme + "://" + d.Host + "/"})
-	}
-	return urls
-}
-
-// envPatchScript rewrites a Magento env.php for a worktree. It reads its
-// parameters from the JSON file passed as the first argument.
-const envPatchScript = `<?php
-$args = json_decode(file_get_contents($argv[1]), true);
-$env = include $args['source'];
-if (!is_array($env)) {
-    fwrite(STDERR, "cannot read " . $args['source'] . "\n");
-    exit(1);
-}
-$env['db']['connection']['default']['dbname'] = $args['dbname'];
-if (isset($env['cache']['frontend']) && is_array($env['cache']['frontend'])) {
-    foreach ($env['cache']['frontend'] as $key => $frontend) {
-        if (is_array($frontend) && array_key_exists('id_prefix', $frontend)) {
-            $env['cache']['frontend'][$key]['id_prefix'] = $args['cache_prefix'];
-        }
-    }
-}
-$search = $env['system']['default']['catalog']['search'] ?? [];
-$found = false;
-foreach (['opensearch_index_prefix', 'elasticsearch7_index_prefix', 'elasticsearch8_index_prefix'] as $key) {
-    if (array_key_exists($key, $search)) {
-        $search[$key] = $args['index_prefix'];
-        $found = true;
-    }
-}
-if (!$found) {
-    $search['opensearch_index_prefix'] = $args['index_prefix'];
-}
-$env['system']['default']['catalog']['search'] = $search;
-foreach ($args['base_urls'] as $u) {
-    if ($u['scope'] === 'default') {
-        $node = &$env['system']['default'];
-    } else {
-        $node = &$env['system'][$u['scope']][$u['code']];
-    }
-    foreach (['unsecure', 'secure'] as $type) {
-        $node['web'][$type]['base_url'] = $u['url'];
-        $node['web'][$type]['base_link_url'] = '{{' . $type . '_base_url}}';
-    }
-    $node['web']['cookie']['cookie_domain'] = '';
-    unset($node);
-}
-$hosts = $args['hosts'];
-array_walk_recursive($env, function (&$value) use ($hosts) {
-    if (!is_string($value)) {
-        return;
-    }
-    foreach ($hosts as $pair) {
-        if ($value === $pair['old'] || $value === '.' . $pair['old']) {
-            $value = str_replace($pair['old'], $pair['new'], $value);
-            return;
-        }
-        $value = preg_replace('#//' . preg_quote($pair['old'], '#') . '(?=[/:]|$)#', '//' . $pair['new'], $value);
-    }
-});
-if (file_put_contents($args['target'], "<?php\nreturn " . var_export($env, true) . ";\n") === false) {
-    fwrite(STDERR, "cannot write " . $args['target'] . "\n");
-    exit(1);
-}
-echo "ok";
-`
-
-// envPatch holds the parameters for envPatchScript.
-type envPatch struct {
-	Source      string     `json:"source"`
-	Target      string     `json:"target"`
-	DBName      string     `json:"dbname"`
-	CachePrefix string     `json:"cache_prefix"`
-	IndexPrefix string     `json:"index_prefix"`
-	Hosts       []hostPair `json:"hosts"`
-	BaseURLs    []scopeURL `json:"base_urls"`
-}
-
-// runPHPScript runs a PHP script with a JSON argument file and returns its output.
-func runPHPScript(phpBin, script string, arg any) (string, error) {
-	dir, err := os.MkdirTemp("", "magebox-worktree-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(dir)
-
-	scriptPath := filepath.Join(dir, "script.php")
-	argPath := filepath.Join(dir, "args.json")
-	data, err := json.Marshal(arg)
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(scriptPath, []byte(script), 0600); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(argPath, data, 0600); err != nil {
-		return "", err
-	}
-
-	out, err := exec.Command(phpBin, scriptPath, argPath).CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return string(out), nil
-}
-
-// envDBNameScript prints the default connection's database name from env.php.
-const envDBNameScript = `<?php
-$args = json_decode(file_get_contents($argv[1]), true);
-$env = include $args['source'];
-echo is_array($env) ? ($env['db']['connection']['default']['dbname'] ?? '') : '';
-`
-
-// envDatabaseName reads the database name from a Magento env.php.
-func envDatabaseName(phpBin, envPath string) string {
-	out, err := runPHPScript(phpBin, envDBNameScript, map[string]string{"source": envPath})
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(out)
-}
-
-// worktreeDependencyPaths returns the git-ignored paths, relative to mainRoot,
-// that a worktree needs to run but that a checkout does not contain.
-func worktreeDependencyPaths(mainRoot string) []string {
-	var paths []string
-	for _, p := range []string{"vendor", "auth.json", filepath.Join("pub", "media")} {
-		if _, err := os.Stat(filepath.Join(mainRoot, p)); err == nil {
-			paths = append(paths, p)
-		}
-	}
-
-	skip := map[string]bool{".git": true, "vendor": true, "var": true, "generated": true, "pub": true}
-	_ = filepath.WalkDir(mainRoot, func(path string, d os.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
-			return nil
-		}
-		rel, _ := filepath.Rel(mainRoot, path)
-		if skip[rel] {
-			return filepath.SkipDir
-		}
-		if d.Name() == "node_modules" {
-			paths = append(paths, rel)
-			return filepath.SkipDir
-		}
-		return nil
-	})
-	return paths
-}
-
-// cloneTree copies src to dst, using copy-on-write clones when the filesystem
-// supports them (APFS, btrfs, XFS) so large trees like vendor/ cost no space.
-func cloneTree(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		return err
-	}
-	var attempts [][]string
-	if runtime.GOOS == "darwin" {
-		attempts = [][]string{{"cp", "-cRp", src, dst}, {"cp", "-Rp", src, dst}}
-	} else {
-		attempts = [][]string{{"cp", "-a", "--reflink=auto", src, dst}}
-	}
-	var lastErr error
-	for _, a := range attempts {
-		out, err := exec.Command(a[0], a[1:]...).CombinedOutput()
-		if err == nil {
-			return nil
-		}
-		lastErr = fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
-		_ = os.RemoveAll(dst)
-	}
-	return lastErr
-}
-
 // worktreeSetup holds everything needed to bring a worktree up.
 type worktreeSetup struct {
 	Name     string
 	MainRoot string
 	Path     string
 	MainCfg  *config.Config
+	// Full runs every check. Without it (magebox open <worktree>) the Magento
+	// checks only run when the code or configuration changed since they passed.
+	Full bool
+	// Strip is the strip specification for a database copy made by this run.
+	Strip string
+}
+
+// worktreeContext resolves the main project from the current directory.
+func worktreeContext() (mainRoot string, mainCfg *config.Config, ok bool) {
+	cwd, err := getCwd()
+	if err != nil {
+		cli.PrintError("%v", err)
+		return "", nil, false
+	}
+	mainRoot, err = worktree.FindMainRoot(cwd)
+	if err != nil {
+		cli.PrintError("%v", err)
+		return "", nil, false
+	}
+	mainCfg, ok = loadProjectConfig(mainRoot)
+	return mainRoot, mainCfg, ok
 }
 
 func runWorktreeCreate(cmd *cobra.Command, args []string) error {
 	name := args[0]
-	if err := validateWorktreeName(name); err != nil {
+	if err := worktree.ValidateName(name); err != nil {
 		cli.PrintError("%v", err)
 		return nil
 	}
-
-	cwd, err := getCwd()
-	if err != nil {
-		return err
-	}
-	mainRoot, err := findMainRoot(cwd)
-	if err != nil {
+	if _, err := worktree.StripPatterns(worktreeStrip); err != nil {
 		cli.PrintError("%v", err)
 		return nil
 	}
-	mainCfg, ok := loadProjectConfig(mainRoot)
+	mainRoot, mainCfg, ok := worktreeContext()
 	if !ok {
 		return nil
 	}
@@ -432,7 +142,10 @@ func runWorktreeCreate(cmd *cobra.Command, args []string) error {
 		branch = args[1]
 	}
 
-	s := &worktreeSetup{Name: name, MainRoot: mainRoot, Path: worktreeDir(mainRoot, name), MainCfg: mainCfg}
+	s := &worktreeSetup{
+		Name: name, MainRoot: mainRoot, Path: worktree.Dir(mainRoot, name), MainCfg: mainCfg,
+		Full: true, Strip: worktreeStrip,
+	}
 
 	cli.PrintTitle("Creating worktree %s", name)
 	fmt.Println()
@@ -444,10 +157,31 @@ func runWorktreeCreate(cmd *cobra.Command, args []string) error {
 	return s.bringUp(!worktreeNoOpen)
 }
 
+// openWorktree brings worktree name up as an isolated project (repairing
+// whatever is missing) and opens it in the browser.
+func openWorktree(name string) error {
+	if err := worktree.ValidateName(name); err != nil {
+		cli.PrintError("%v", err)
+		return nil
+	}
+	mainRoot, mainCfg, ok := worktreeContext()
+	if !ok {
+		return nil
+	}
+	path := worktree.Dir(mainRoot, name)
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		cli.PrintError("Worktree %q not found in %s; create it with: magebox worktree create %s", name, path, name)
+		return nil
+	}
+	s := &worktreeSetup{Name: name, MainRoot: mainRoot, Path: path, MainCfg: mainCfg}
+	return s.bringUp(true)
+}
+
 // bringUp runs every setup step after the git worktree exists. Each step checks
 // the current state first, so it also repairs a partially set-up worktree.
 func (s *worktreeSetup) bringUp(open bool) error {
-	if err := s.ensureLocalConfig(); err != nil {
+	cfgChanged, err := s.ensureLocalConfig()
+	if err != nil {
 		cli.PrintError("%v", err)
 		return nil
 	}
@@ -462,19 +196,29 @@ func (s *worktreeSetup) bringUp(open bool) error {
 	if err != nil {
 		return err
 	}
-	phpBin := p.PHPBinary(s.MainCfg.PHP)
+	phpBin := p.PHPBinary(wtCfg.PHP)
+	stateDir := filepath.Join(p.MageBoxDir(), "worktrees")
+	statePath := worktree.StatePath(stateDir, wtCfg.DatabaseName())
+	state := worktree.LoadState(statePath)
+	defer func() {
+		if err := state.Save(statePath); err != nil {
+			cli.PrintWarning("Could not save worktree state: %v", err)
+		}
+	}()
 
-	s.ensureDependencies()
+	s.ensureDependencies(state)
 	s.ensureComposer()
 
 	pairs := s.hostPairs(wtCfg)
 	envReady := s.ensureEnvPHP(phpBin, wtCfg, pairs)
 
 	mgr := project.NewManager(p)
-	if err := startProject(mgr, s.Path, false); err != nil {
-		return err
+	if s.Full || cfgChanged || !worktreeRunning(mgr, s.Path) {
+		if err := startProject(mgr, s.Path, false); err != nil {
+			return err
+		}
+		cli.PrintSuccess("Project %s started", cli.Highlight(wtCfg.Name))
 	}
-	cli.PrintSuccess("Project %s started", cli.Highlight(wtCfg.Name))
 
 	if !envReady {
 		// No env.php to start from: MageBox generated one on start, give it the
@@ -482,17 +226,25 @@ func (s *worktreeSetup) bringUp(open bool) error {
 		s.ensureEnvPHP(phpBin, wtCfg, pairs)
 	}
 
-	markerDir := filepath.Join(p.MageBoxDir(), "worktrees")
-	dbOK, err := s.ensureDatabaseCopy(phpBin, wtCfg, markerDir)
+	if s.Strip != "" {
+		state.Strip = s.Strip
+	}
+	dbOK, err := s.ensureDatabaseCopy(phpBin, wtCfg, stateDir, state.Strip)
 	if err != nil {
 		cli.PrintError("%v", err)
-		cli.PrintInfo("Fix the cause and run the command again; the incomplete copy is removed first")
+		if !errors.Is(err, errCopyInterrupted) {
+			cli.PrintInfo("Fix the cause and run the command again; the incomplete copy is removed first")
+		}
 		return fmt.Errorf("worktree %s is not ready", s.Name)
 	}
 
 	if dbOK && wtCfg.IsMagento() {
-		s.ensureSchemaUpToDate(phpBin)
-		s.ensureConfigImported(phpBin)
+		if s.Full || worktree.Fingerprint(s.Path) != state.Fingerprint {
+			if s.ensureSchemaUpToDate(phpBin) && s.ensureConfigImported(phpBin) {
+				// setup:upgrade may update config.php: fingerprint afterwards.
+				state.Fingerprint = worktree.Fingerprint(s.Path)
+			}
+		}
 		s.ensureSearchIndex(phpBin, wtCfg)
 	}
 
@@ -504,17 +256,31 @@ func (s *worktreeSetup) bringUp(open bool) error {
 	return openProject(s.Path)
 }
 
+// worktreeRunning reports whether the worktree project is served: the shared
+// services run and its PHP-FPM pool and nginx vhosts exist.
+func worktreeRunning(mgr *project.Manager, path string) bool {
+	if !projectFullyRunning(mgr, path) {
+		return false
+	}
+	status, err := mgr.Status(path)
+	if err != nil {
+		return false
+	}
+	if _, err := os.Stat(status.ConfigPaths.PHPFPMPool); err != nil {
+		return false
+	}
+	return len(status.ConfigPaths.NginxVhosts) > 0
+}
+
 // ensureGitWorktree creates the git worktree unless it already exists.
 func (s *worktreeSetup) ensureGitWorktree(branch string) error {
-	worktrees, err := listGitWorktrees(s.MainRoot)
+	existing, err := worktree.Find(s.MainRoot, s.Path)
 	if err != nil {
 		return err
 	}
-	for _, wt := range worktrees {
-		if wt.Path == s.Path {
-			cli.PrintInfo("Git worktree exists: %s (%s)", cli.Path(s.Path), wt.Branch)
-			return nil
-		}
+	if existing != nil {
+		cli.PrintInfo("Git worktree exists: %s (%s)", cli.Path(s.Path), existing.Branch)
+		return nil
 	}
 	if _, err := os.Stat(s.Path); err == nil {
 		return fmt.Errorf("%s exists but is not a git worktree of %s", s.Path, s.MainRoot)
@@ -543,34 +309,46 @@ func (s *worktreeSetup) ensureGitWorktree(branch string) error {
 	return nil
 }
 
-// ensureLocalConfig (re)writes the worktree's .magebox.local.yaml.
-func (s *worktreeSetup) ensureLocalConfig() error {
+// ensureLocalConfig derives the worktree's .magebox.local.yaml from its
+// .magebox.yaml and reports whether the file changed.
+func (s *worktreeSetup) ensureLocalConfig() (bool, error) {
 	src, err := os.ReadFile(filepath.Join(s.Path, config.ConfigFileName))
 	if os.IsNotExist(err) {
 		src, err = os.ReadFile(filepath.Join(s.Path, config.ConfigFileNameLegacy))
 	}
 	if err != nil {
-		return fmt.Errorf("cannot read %s in worktree: %w", config.ConfigFileName, err)
+		return false, fmt.Errorf("cannot read %s in worktree: %w", config.ConfigFileName, err)
 	}
-	out, err := worktreeLocalConfig(src, s.Name)
+	out, err := worktree.LocalConfig(src, s.Name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	dest := filepath.Join(s.Path, config.LocalConfigFileName)
+	if current, err := os.ReadFile(dest); err == nil && bytes.Equal(current, out) {
+		return false, nil
+	}
 	if err := os.WriteFile(dest, out, 0644); err != nil {
-		return fmt.Errorf("cannot write %s: %w", config.LocalConfigFileName, err)
+		return false, fmt.Errorf("cannot write %s: %w", config.LocalConfigFileName, err)
 	}
 	cli.PrintSuccess("Wrote %s", config.LocalConfigFileName)
-	return nil
+	return true, nil
 }
 
-// ensureGitExclude keeps the generated .magebox.local.yaml out of git status,
-// so the worktree stays clean and can be removed without --force.
+// ensureGitExclude keeps the worktrees out of the main project's git status
+// and the generated .magebox.local.yaml out of the worktree's, so both stay
+// clean and the worktree can be removed without --force.
 func (s *worktreeSetup) ensureGitExclude() {
-	if exec.Command("git", "-C", s.Path, "check-ignore", "-q", config.LocalConfigFileName).Run() == nil {
+	ensureGitExcluded(s.MainRoot, s.MainRoot, ".claude/worktrees/x", "/.claude/worktrees/")
+	ensureGitExcluded(s.MainRoot, s.Path, config.LocalConfigFileName, "/"+config.LocalConfigFileName)
+}
+
+// ensureGitExcluded adds pattern to the repository's .git/info/exclude unless
+// path, checked from dir, is already ignored.
+func ensureGitExcluded(mainRoot, dir, path, pattern string) {
+	if exec.Command("git", "-C", dir, "check-ignore", "-q", "--no-index", path).Run() == nil {
 		return
 	}
-	excludePath := filepath.Join(s.MainRoot, ".git", "info", "exclude")
+	excludePath := filepath.Join(mainRoot, ".git", "info", "exclude")
 	if err := os.MkdirAll(filepath.Dir(excludePath), 0755); err != nil {
 		return
 	}
@@ -579,17 +357,42 @@ func (s *worktreeSetup) ensureGitExclude() {
 		return
 	}
 	defer f.Close()
-	_, _ = fmt.Fprintf(f, "\n# MageBox worktree overrides\n/%s\n", config.LocalConfigFileName)
+	_, _ = fmt.Fprintf(f, "\n# Added by magebox worktree\n%s\n", pattern)
 }
 
-// ensureDependencies clones git-ignored dependencies from the main project.
-func (s *worktreeSetup) ensureDependencies() {
-	for _, rel := range worktreeDependencyPaths(s.MainRoot) {
+// ensureDependencies clones git-ignored dependencies from the main project, but
+// only those the worktree does not have yet: once there, they belong to the
+// worktree (composer require, npm install) and are never refilled.
+func (s *worktreeSetup) ensureDependencies(state *worktree.State) {
+	media := filepath.Join("pub", "media")
+	for _, rel := range worktree.DependencyPaths(s.MainRoot) {
+		dst := filepath.Join(s.Path, rel)
+		switch rel {
+		case "vendor":
+			// The checkout may track files in vendor/ (.htaccess), so check
+			// for an installed vendor/ instead of the directory.
+			if fileExists(filepath.Join(dst, "autoload.php")) {
+				continue
+			}
+		case media:
+			// pub/media holds tracked placeholders too: copy it once.
+			if state.MediaCopied {
+				continue
+			}
+		default:
+			if fileExists(dst) {
+				continue
+			}
+		}
+
 		start := time.Now()
-		copied, err := mergeClone(filepath.Join(s.MainRoot, rel), filepath.Join(s.Path, rel))
+		copied, err := worktree.MergeClone(filepath.Join(s.MainRoot, rel), dst)
 		if err != nil {
 			cli.PrintWarning("Could not copy %s: %v", rel, err)
 			continue
+		}
+		if rel == media {
+			state.MediaCopied = true
 		}
 		if copied > 0 {
 			cli.PrintSuccess("Copied %s (%s)", rel, time.Since(start).Round(time.Millisecond))
@@ -597,62 +400,23 @@ func (s *worktreeSetup) ensureDependencies() {
 	}
 }
 
-// mergeClone copies everything in src that is missing in dst and returns the
-// number of entries it cloned. Existing entries in dst, such as files tracked
-// in git (vendor/.htaccess, pub/media placeholders), are never overwritten.
-func mergeClone(src, dst string) (int, error) {
-	dstInfo, err := os.Lstat(dst)
-	if os.IsNotExist(err) {
-		if err := cloneTree(src, dst); err != nil {
-			return 0, err
-		}
-		return 1, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	srcInfo, err := os.Lstat(src)
-	if err != nil {
-		return 0, err
-	}
-	if !srcInfo.IsDir() || !dstInfo.IsDir() {
-		return 0, nil
-	}
-
-	entries, err := os.ReadDir(src)
-	if err != nil {
-		return 0, err
-	}
-	copied := 0
-	for _, e := range entries {
-		n, err := mergeClone(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name()))
-		copied += n
-		if err != nil {
-			return copied, err
-		}
-	}
-	return copied, nil
+func fileExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
 }
 
-// ensureComposer runs composer install when the worktree's composer.lock
-// differs from the main project's (whose vendor/ was cloned).
+// ensureComposer runs composer install when vendor/ does not hold exactly the
+// packages in the worktree's composer.lock (its branch may lock others).
 func (s *worktreeSetup) ensureComposer() {
-	wtLock, err := os.ReadFile(filepath.Join(s.Path, "composer.lock"))
-	if err != nil {
+	if worktree.VendorMatchesLock(s.Path) {
 		return
 	}
-	mainLock, _ := os.ReadFile(filepath.Join(s.MainRoot, "composer.lock"))
-	_, vendorErr := os.Stat(filepath.Join(s.Path, "vendor", "autoload.php"))
-	if bytes.Equal(wtLock, mainLock) && vendorErr == nil {
-		return
-	}
-
 	composerBin, err := exec.LookPath("composer")
 	if err != nil {
-		cli.PrintWarning("composer.lock differs from the main project, but composer is not in PATH: run composer install in %s", s.Path)
+		cli.PrintWarning("vendor/ does not match composer.lock, but composer is not in PATH: run composer install in %s", s.Path)
 		return
 	}
-	cli.PrintInfo("composer.lock differs from the main project, running composer install...")
+	cli.PrintInfo("vendor/ does not match composer.lock, running composer install...")
 	c := exec.Command(composerBin, "install", "--no-interaction")
 	c.Dir = s.Path
 	c.Stdout = os.Stdout
@@ -664,7 +428,7 @@ func (s *worktreeSetup) ensureComposer() {
 
 // hostPairs maps the hosts of the main project, and those in the worktree's own
 // .magebox.yaml (its branch may differ), to the worktree hosts.
-func (s *worktreeSetup) hostPairs(wtCfg *config.Config) []hostPair {
+func (s *worktreeSetup) hostPairs(wtCfg *config.Config) []worktree.HostPair {
 	var hosts []string
 	for _, d := range s.MainCfg.Domains {
 		hosts = append(hosts, d.Host)
@@ -687,8 +451,8 @@ func (s *worktreeSetup) hostPairs(wtCfg *config.Config) []hostPair {
 	for _, d := range wtCfg.Domains {
 		wtHosts[d.Host] = true
 	}
-	var pairs []hostPair
-	for _, p := range worktreeHostPairs(hosts, s.Name) {
+	var pairs []worktree.HostPair
+	for _, p := range worktree.HostPairs(hosts, s.Name) {
 		if !wtHosts[p.Old] {
 			pairs = append(pairs, p)
 		}
@@ -698,34 +462,36 @@ func (s *worktreeSetup) hostPairs(wtCfg *config.Config) []hostPair {
 
 // ensureEnvPHP derives the worktree's env.php from the main project's, so it
 // keeps the crypt key and locked config values; like .magebox.local.yaml it is
-// rewritten on every run. Without a main env.php the worktree's own is patched.
-// It returns false when there was no env.php to start from.
-func (s *worktreeSetup) ensureEnvPHP(phpBin string, wtCfg *config.Config, pairs []hostPair) bool {
+// derived again on every run. Without a main env.php the worktree's own is
+// patched. It returns false when there was no env.php to start from.
+func (s *worktreeSetup) ensureEnvPHP(phpBin string, wtCfg *config.Config, pairs []worktree.HostPair) bool {
 	target := filepath.Join(s.Path, "app", "etc", "env.php")
 	source := filepath.Join(s.MainRoot, "app", "etc", "env.php")
-	if _, err := os.Stat(source); err != nil {
+	if !fileExists(source) {
 		source = target
-		if _, err := os.Stat(source); err != nil {
+		if !fileExists(source) {
 			return false
 		}
 	}
 
 	dbName := wtCfg.DatabaseName()
-	_, err := runPHPScript(phpBin, envPatchScript, envPatch{
+	changed, err := worktree.PatchEnv(phpBin, worktree.EnvPatch{
 		Source:      source,
 		Target:      target,
 		DBName:      dbName,
-		CachePrefix: worktreeCachePrefix(dbName),
-		IndexPrefix: worktreeIndexPrefix(dbName),
+		CachePrefix: worktree.CachePrefix(dbName),
+		IndexPrefix: worktree.IndexPrefix(dbName),
 		Hosts:       pairs,
-		BaseURLs:    worktreeBaseURLs(wtCfg),
+		BaseURLs:    worktree.BaseURLs(wtCfg.Domains),
 	})
 	if err != nil {
 		cli.PrintWarning("Could not write app/etc/env.php: %v", err)
 		return false
 	}
-	cli.PrintSuccess("Wrote app/etc/env.php (database %s, index prefix %s, base URLs for %d domains)",
-		dbName, worktreeIndexPrefix(dbName), len(wtCfg.Domains))
+	if changed {
+		cli.PrintSuccess("Wrote app/etc/env.php (database %s, index prefix %s, base URLs for %d domains)",
+			dbName, worktree.IndexPrefix(dbName), len(wtCfg.Domains))
+	}
 	return true
 }
 
@@ -758,31 +524,45 @@ func filterPasswordWarning(s string) string {
 	return strings.Join(keep, "\n")
 }
 
+// sqlString quotes s as a MySQL string literal.
+func sqlString(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
+}
+
+// mainDatabaseNames returns the names the main project's database goes by: the
+// one in its env.php and the one MageBox derives from its config.
+func (s *worktreeSetup) mainDatabaseNames(phpBin string) []string {
+	names := []string{s.MainCfg.DatabaseName()}
+	if env := worktree.EnvDatabaseName(phpBin, filepath.Join(s.MainRoot, "app", "etc", "env.php")); env != "" {
+		names = append([]string{env}, names...)
+	}
+	return names
+}
+
 // ensureDatabaseCopy copies the main project's database into the worktree's
 // database when that one has no tables yet. The copy is not modified: every
 // worktree-specific setting lives in env.php, which takes precedence.
 //
-// A marker file in markerDir exists while a copy is in progress. If it is still
+// A marker file in stateDir exists while a copy is in progress. If it is still
 // there on the next run, the copy failed or was interrupted: the incomplete
 // database is dropped and copied again. It returns false, without an error,
 // when the project has no database to copy.
-func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, markerDir string) (bool, error) {
+func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, stateDir, strip string) (bool, error) {
 	db, err := getDbInfo(wtCfg)
 	if err != nil {
 		return false, nil
 	}
 	target := wtCfg.DatabaseName()
-
-	source := envDatabaseName(phpBin, filepath.Join(s.MainRoot, "app", "etc", "env.php"))
-	if source == "" {
-		source = s.MainCfg.DatabaseName()
+	mainNames := s.mainDatabaseNames(phpBin)
+	source := mainNames[0]
+	for _, n := range mainNames {
+		if n == target {
+			return false, fmt.Errorf("worktree database %s is the main project's database, refusing to copy", target)
+		}
 	}
-	if source == target {
-		return false, fmt.Errorf("worktree database %s is the main project's database, refusing to copy", target)
-	}
 
-	marker := filepath.Join(markerDir, target+".copying")
-	if _, err := os.Stat(marker); err == nil {
+	marker := filepath.Join(stateDir, target+".copying")
+	if fileExists(marker) {
 		cli.PrintWarning("The previous copy into %s did not finish, dropping it", target)
 		if _, err := mysqlExec(db, "", fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", target)); err != nil {
 			return false, fmt.Errorf("dropping incomplete database %s: %w", target, err)
@@ -796,19 +576,24 @@ func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, 
 	}
 	if count != "0" {
 		_ = os.Remove(marker)
-		cli.PrintInfo("Database %s already has data, not copying", target)
+		if s.Full {
+			cli.PrintInfo("Database %s already has data, not copying", target)
+		}
 		return true, nil
 	}
 
-	if err := os.MkdirAll(markerDir, 0755); err != nil {
+	if err := os.MkdirAll(stateDir, 0755); err != nil {
 		return false, err
 	}
 	if err := os.WriteFile(marker, []byte(source+"\n"), 0644); err != nil {
 		return false, err
 	}
-	if err := copyDatabase(db, source, target); err != nil {
+	if err := copyDatabase(db, source, target, strip); err != nil {
 		if _, dropErr := mysqlExec(db, "", fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", target)); dropErr == nil {
 			_ = os.Remove(marker)
+		}
+		if errors.Is(err, errCopyInterrupted) {
+			return false, err
 		}
 		return false, fmt.Errorf("copying database %s to %s failed: %w", source, target, err)
 	}
@@ -816,41 +601,97 @@ func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, 
 	return true, nil
 }
 
-// tailBuffer keeps the last bytes written to it.
-type tailBuffer struct {
-	buf []byte
-	max int
-}
+// errCopyInterrupted is returned when the user interrupts a database copy.
+var errCopyInterrupted = errors.New("database copy interrupted; the incomplete copy was removed")
 
-func (t *tailBuffer) Write(p []byte) (int, error) {
-	t.buf = append(t.buf, p...)
-	if len(t.buf) > t.max {
-		t.buf = append([]byte(nil), t.buf[len(t.buf)-t.max:]...)
-	}
-	return len(p), nil
-}
+// dumpBaseArgs are the mysqldump options for a consistent copy without locks.
+var dumpBaseArgs = []string{"--single-transaction", "--quick", "--no-tablespaces"}
 
-// dumpCompleted reports whether a mysqldump stream ended normally: mysqldump
-// writes "-- Dump completed" as its last line.
-func dumpCompleted(tail []byte) bool {
-	return bytes.Contains(tail, []byte("-- Dump completed"))
-}
+// copyDatabase copies source into target inside the database container. Tables
+// matching strip are copied without their data. On Ctrl-C it stops the copy,
+// also inside the container, and returns errCopyInterrupted.
+func copyDatabase(db *dbInfo, source, target, strip string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-// copyDatabase streams a dump of source into target inside the database container.
-func copyDatabase(db *dbInfo, source, target string) error {
 	if _, err := mysqlExec(db, "", fmt.Sprintf(
 		"CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", target)); err != nil {
 		return err
 	}
 
-	cli.PrintInfo("Copying database %s to %s...", source, target)
-	pw := "-p" + docker.DefaultDBRootPassword
-	dump := exec.Command("docker", "exec", db.ContainerName, db.dumpBin(), "-uroot", pw,
-		"--single-transaction", "--quick", "--no-tablespaces", "--routines", "--triggers",
+	var stripped []string
+	if strip != "" {
+		patterns, err := worktree.StripPatterns(strip)
+		if err != nil {
+			return err
+		}
+		out, err := mysqlExec(db, "", fmt.Sprintf(
+			"SELECT table_name FROM information_schema.tables WHERE table_schema = %s AND table_type = 'BASE TABLE'",
+			sqlString(source)))
+		if err != nil {
+			return fmt.Errorf("listing tables of %s: %w", source, err)
+		}
+		stripped = worktree.MatchTables(strings.Fields(out), patterns)
+	}
+
+	if len(stripped) > 0 {
+		cli.PrintInfo("Copying database %s to %s (structure only for %d tables)...", source, target, len(stripped))
+	} else {
+		cli.PrintInfo("Copying database %s to %s...", source, target)
+	}
+	start := time.Now()
+
+	args := append(append([]string{}, dumpBaseArgs...), "--routines", "--triggers",
 		// Skip tables that cannot be dumped (e.g. orphaned in the data dictionary)
 		// instead of aborting the whole copy; they are reported below.
-		"--force", source)
-	restore := exec.Command("docker", "exec", "-i", db.ContainerName, db.clientBin(), "-uroot", pw, target)
+		"--force")
+	for _, t := range stripped {
+		args = append(args, "--ignore-table="+source+"."+t)
+	}
+	if err := pipeDump(ctx, db, append(args, source), target, "Copying"); err != nil {
+		return interrupted(ctx, db, source, target, err)
+	}
+	if len(stripped) > 0 {
+		args := append(append([]string{}, dumpBaseArgs...), "--no-data", source)
+		if err := pipeDump(ctx, db, append(args, stripped...), target, "Structure"); err != nil {
+			return interrupted(ctx, db, source, target, err)
+		}
+	}
+	cli.PrintSuccess("Database copied in %s", time.Since(start).Round(time.Second))
+	return nil
+}
+
+// interrupted turns err into errCopyInterrupted when the user interrupted the
+// copy, after ending the dump and import inside the container: stopping the
+// local docker exec processes does not stop those.
+func interrupted(ctx context.Context, db *dbInfo, source, target string, err error) error {
+	if ctx.Err() == nil {
+		return err
+	}
+	fmt.Println()
+	cli.PrintWarning("Interrupted, stopping the copy...")
+	// docker exec connects over the container's socket (host "localhost");
+	// PHP connects over TCP, so the main project's connections are spared.
+	ids, qErr := mysqlExec(db, "", fmt.Sprintf(
+		"SELECT id FROM information_schema.processlist WHERE id <> CONNECTION_ID() AND host = 'localhost' AND db IN (%s, %s)",
+		sqlString(source), sqlString(target)))
+	if qErr == nil {
+		for _, id := range strings.Fields(ids) {
+			_, _ = mysqlExec(db, "", "KILL "+id)
+		}
+	}
+	return errCopyInterrupted
+}
+
+// pipeDump streams `mysqldump dumpArgs` into the target database inside the
+// database container, showing progress.
+func pipeDump(ctx context.Context, db *dbInfo, dumpArgs []string, target, label string) error {
+	pw := "-p" + docker.DefaultDBRootPassword
+	dump := exec.CommandContext(ctx, "docker", append([]string{"exec", db.ContainerName, db.dumpBin(), "-uroot", pw}, dumpArgs...)...)
+	restore := exec.CommandContext(ctx, "docker", "exec", "-i", db.ContainerName, db.clientBin(), "-uroot", pw, target)
+	// Keep Ctrl-C from the terminal away from docker: copyDatabase handles it.
+	dump.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	restore.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	var dumpErr, restoreErr bytes.Buffer
 	dump.Stderr = &dumpErr
@@ -860,14 +701,13 @@ func copyDatabase(db *dbInfo, source, target string) error {
 	if err != nil {
 		return err
 	}
-	bar := progress.NewBar("Copying")
-	tail := &tailBuffer{max: 512}
+	bar := progress.NewBar(label)
+	tail := &worktree.TailBuffer{Max: 512}
 	restore.Stdin = progress.NewReader(io.TeeReader(bufio.NewReaderSize(stdout, 1<<20), tail), 0, bar.Update)
 
 	if err := dump.Start(); err != nil {
 		return err
 	}
-	start := time.Now()
 	runErr := restore.Run()
 	if runErr != nil {
 		_ = dump.Process.Kill()
@@ -876,11 +716,14 @@ func copyDatabase(db *dbInfo, source, target string) error {
 	waitErr := dump.Wait()
 	bar.Finish()
 
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if runErr != nil {
 		return fmt.Errorf("import: %v %s", runErr, filterPasswordWarning(restoreErr.String()))
 	}
 	if waitErr != nil {
-		if !dumpCompleted(tail.buf) {
+		if !worktree.DumpCompleted(tail.Bytes()) {
 			return fmt.Errorf("dump: %v %s", waitErr, filterPasswordWarning(dumpErr.String()))
 		}
 		// --force: the dump finished, but some tables could not be dumped.
@@ -890,7 +733,6 @@ func copyDatabase(db *dbInfo, source, target string) error {
 			}
 		}
 	}
-	cli.PrintSuccess("Database copied in %s", time.Since(start).Round(time.Second))
 	return nil
 }
 
@@ -904,31 +746,37 @@ func (s *worktreeSetup) runMagento(phpBin string, args ...string) error {
 }
 
 // ensureSchemaUpToDate runs setup:upgrade when the worktree's code expects a
-// different database schema than the copied database has.
-func (s *worktreeSetup) ensureSchemaUpToDate(phpBin string) {
+// different database schema than the copied database has. It reports whether
+// the schema is up to date afterwards.
+func (s *worktreeSetup) ensureSchemaUpToDate(phpBin string) bool {
 	c := exec.Command(phpBin, "bin/magento", "setup:db:status")
 	c.Dir = s.Path
 	if c.Run() == nil {
-		return
+		return true
 	}
 	cli.PrintInfo("Database schema needs an upgrade, running setup:upgrade...")
 	if err := s.runMagento(phpBin, "setup:upgrade", "--keep-generated"); err != nil {
 		cli.PrintWarning("setup:upgrade failed: %v", err)
+		return false
 	}
+	return true
 }
 
 // ensureConfigImported runs app:config:import when the configuration in
-// env.php (rewritten for the worktree) differs from what Magento has imported.
-func (s *worktreeSetup) ensureConfigImported(phpBin string) {
+// env.php (derived for the worktree) differs from what Magento has imported.
+// It reports whether the configuration is imported afterwards.
+func (s *worktreeSetup) ensureConfigImported(phpBin string) bool {
 	c := exec.Command(phpBin, "bin/magento", "app:config:status")
 	c.Dir = s.Path
 	if c.Run() == nil {
-		return
+		return true
 	}
 	cli.PrintInfo("Importing the worktree configuration (app:config:import)...")
 	if err := s.runMagento(phpBin, "app:config:import", "--no-interaction"); err != nil {
 		cli.PrintWarning("app:config:import failed: %v", err)
+		return false
 	}
+	return true
 }
 
 // searchPort returns the host port of the project's search engine, or 0.
@@ -942,32 +790,14 @@ func searchPort(cfg *config.Config) int {
 	return 0
 }
 
-// searchIndexes returns the names of the indexes starting with prefix.
-func searchIndexes(port int, prefix string) ([]string, error) {
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/_cat/indices/%s_*?h=index", port, prefix))
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("search engine returned %s", resp.Status)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	return strings.Fields(string(body)), nil
-}
-
 // ensureSearchIndex builds the worktree's catalog search index when it has none.
 func (s *worktreeSetup) ensureSearchIndex(phpBin string, wtCfg *config.Config) {
 	port := searchPort(wtCfg)
 	if port == 0 {
 		return
 	}
-	prefix := worktreeIndexPrefix(wtCfg.DatabaseName())
-	if indexes, err := searchIndexes(port, prefix); err == nil && len(indexes) > 0 {
+	prefix := worktree.IndexPrefix(wtCfg.DatabaseName())
+	if indexes, err := worktree.SearchIndexes(port, prefix); err == nil && len(indexes) > 0 {
 		return
 	}
 	cli.PrintInfo("Building search index %s_*...", prefix)
@@ -981,18 +811,18 @@ func runWorktreeList(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	mainRoot, err := findMainRoot(cwd)
+	mainRoot, err := worktree.FindMainRoot(cwd)
 	if err != nil {
 		cli.PrintError("%v", err)
 		return nil
 	}
-	worktrees, err := listGitWorktrees(mainRoot)
+	worktrees, err := worktree.List(mainRoot)
 	if err != nil {
 		cli.PrintError("%v", err)
 		return nil
 	}
 
-	prefix := filepath.Join(worktreesRoot(mainRoot), filepath.Base(mainRoot)+"-")
+	prefix := worktree.Root(mainRoot) + string(filepath.Separator)
 	found := false
 	for _, wt := range worktrees {
 		if !strings.HasPrefix(wt.Path, prefix) {
@@ -1023,33 +853,22 @@ func runWorktreeList(cmd *cobra.Command, args []string) error {
 
 func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 	name := args[0]
-	if err := validateWorktreeName(name); err != nil {
+	if err := worktree.ValidateName(name); err != nil {
 		cli.PrintError("%v", err)
 		return nil
 	}
-	cwd, err := getCwd()
-	if err != nil {
-		return err
-	}
-	mainRoot, err := findMainRoot(cwd)
-	if err != nil {
-		cli.PrintError("%v", err)
+	mainRoot, mainCfg, ok := worktreeContext()
+	if !ok {
 		return nil
 	}
-	path := worktreeDir(mainRoot, name)
+	path := worktree.Dir(mainRoot, name)
 
-	worktrees, err := listGitWorktrees(mainRoot)
+	existing, err := worktree.Find(mainRoot, path)
 	if err != nil {
 		cli.PrintError("%v", err)
 		return nil
 	}
-	registered := false
-	for _, wt := range worktrees {
-		if wt.Path == path {
-			registered = true
-		}
-	}
-	if !registered {
+	if existing == nil {
 		cli.PrintError("No worktree %s at %s", name, path)
 		return nil
 	}
@@ -1062,18 +881,27 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	p, err := getPlatform()
+	if err != nil {
+		return err
+	}
+	s := &worktreeSetup{Name: name, MainRoot: mainRoot, Path: path, MainCfg: mainCfg}
+
 	wtCfg, cfgErr := config.LoadFromPath(path)
-	dbName := ""
-	if cfgErr == nil {
+	dbName := worktree.DatabaseName(mainCfg.DatabaseName(), name)
+	if cfgErr == nil && wtCfg.Database != "" {
 		dbName = wtCfg.DatabaseName()
+	}
+	for _, n := range s.mainDatabaseNames(p.PHPBinary(mainCfg.PHP)) {
+		if n == dbName {
+			cli.PrintError("Database %s belongs to the main project; remove the worktree with git instead", dbName)
+			return nil
+		}
 	}
 
 	if !worktreeRemoveYes {
-		fmt.Printf("This removes %s", cli.Path(path))
-		if dbName != "" {
-			fmt.Printf(", database %s and its search indexes", cli.Highlight(dbName))
-		}
-		fmt.Print(". Continue? [y/N]: ")
+		fmt.Printf("This removes %s, database %s and its search indexes. Continue? [y/N]: ",
+			cli.Path(path), cli.Highlight(dbName))
 		var confirm string
 		_, _ = fmt.Scanln(&confirm)
 		if confirm != "y" && confirm != "Y" {
@@ -1083,10 +911,6 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 	}
 
 	if cfgErr == nil {
-		p, err := getPlatform()
-		if err != nil {
-			return err
-		}
 		if err := project.NewManager(p).Stop(path); err != nil {
 			cli.PrintWarning("Stopping project: %v", err)
 		} else {
@@ -1094,10 +918,7 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 		}
 
 		if db, err := getDbInfo(wtCfg); err == nil {
-			mainCfg, mainErr := config.LoadFromPath(mainRoot)
-			if mainErr == nil && mainCfg.DatabaseName() == dbName {
-				cli.PrintError("Database %s belongs to the main project, not dropping it", dbName)
-			} else if _, err := mysqlExec(db, "", fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", dbName)); err != nil {
+			if _, err := mysqlExec(db, "", fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", dbName)); err != nil {
 				cli.PrintWarning("Dropping database %s: %v", dbName, err)
 			} else {
 				cli.PrintSuccess("Database %s dropped", dbName)
@@ -1105,9 +926,18 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 		}
 
 		if port := searchPort(wtCfg); port != 0 {
-			removeSearchIndexes(port, worktreeIndexPrefix(dbName))
+			prefix := worktree.IndexPrefix(dbName)
+			if n, err := worktree.RemoveSearchIndexes(port, prefix); err != nil {
+				cli.PrintWarning("Removing search indexes: %v", err)
+			} else if n > 0 {
+				cli.PrintSuccess("Removed %d search indexes (%s_*)", n, prefix)
+			}
 		}
 	}
+
+	stateDir := filepath.Join(p.MageBoxDir(), "worktrees")
+	_ = os.Remove(worktree.StatePath(stateDir, dbName))
+	_ = os.Remove(filepath.Join(stateDir, dbName+".copying"))
 
 	gitArgs := []string{"-C", mainRoot, "worktree", "remove", path}
 	if worktreeForce {
@@ -1119,32 +949,4 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 	}
 	cli.PrintSuccess("Worktree %s removed (branch kept)", name)
 	return nil
-}
-
-// removeSearchIndexes deletes every index starting with prefix.
-func removeSearchIndexes(port int, prefix string) {
-	indexes, err := searchIndexes(port, prefix)
-	if err != nil {
-		cli.PrintWarning("Listing search indexes: %v", err)
-		return
-	}
-	client := &http.Client{Timeout: 30 * time.Second}
-	removed := 0
-	for _, idx := range indexes {
-		req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("http://127.0.0.1:%d/%s", port, idx), nil)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			removed++
-		}
-	}
-	if removed > 0 {
-		cli.PrintSuccess("Removed %d search indexes (%s_*)", removed, prefix)
-	}
 }

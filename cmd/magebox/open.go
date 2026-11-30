@@ -1,19 +1,13 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"strings"
 
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
 
 	"qoliber/magebox/internal/cli"
-	"qoliber/magebox/internal/config"
 	"qoliber/magebox/internal/project"
 )
 
@@ -21,40 +15,17 @@ var openCmd = &cobra.Command{
 	Use:   "open [worktree]",
 	Short: "Open project in browser",
 	Long: "Starts the project if not already running, then opens the first domain from .magebox.yaml in the default browser.\n\n" +
-		"With a worktree argument, MageBox opens ../worktrees/<project>-<worktree> (see 'magebox worktree create') or " +
-		".claude/worktrees/<worktree>, after setting it up as an isolated project: its own .magebox.local.yaml, " +
-		"dependencies, env.php, database copy and search index. Steps that are already done are skipped.",
-	Args: cobra.MaximumNArgs(1),
-	RunE: runOpen,
+		"With a worktree argument, MageBox opens .claude/worktrees/<worktree> (see 'magebox worktree create'), " +
+		"after checking it is set up as an isolated project: missing dependencies, env.php, database or " +
+		"search index are repaired. The Magento checks (setup:upgrade, app:config:import) only run when the " +
+		"code or configuration changed since they last passed.",
+	Args:         cobra.MaximumNArgs(1),
+	RunE:         runOpen,
+	SilenceUsage: true,
 }
 
 func init() {
 	rootCmd.AddCommand(openCmd)
-}
-
-// openWorktree brings worktree name up as an isolated project (repairing
-// whatever is missing) and opens it in the browser.
-func openWorktree(cwd, name string) error {
-	if err := validateWorktreeName(name); err != nil {
-		cli.PrintError("%v", err)
-		return nil
-	}
-	mainRoot, err := findMainRoot(cwd)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
-	}
-	mainCfg, ok := loadProjectConfig(mainRoot)
-	if !ok {
-		return nil
-	}
-	path, err := resolveWorktreePath(mainRoot, name)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
-	}
-	s := &worktreeSetup{Name: name, MainRoot: mainRoot, Path: path, MainCfg: mainCfg}
-	return s.bringUp(true)
 }
 
 func runOpen(cmd *cobra.Command, args []string) error {
@@ -64,7 +35,7 @@ func runOpen(cmd *cobra.Command, args []string) error {
 	}
 
 	if len(args) == 1 {
-		return openWorktree(cwd, args[0])
+		return openWorktree(args[0])
 	}
 
 	return openProject(cwd)
@@ -114,86 +85,6 @@ func openProject(projectPath string) error {
 	}
 
 	return browser.Start()
-}
-
-// resolveWorktreePath finds worktree name of the project at mainRoot: first in
-// ../worktrees/<project>-<name> (created by `magebox worktree create`), then in
-// .claude/worktrees/<name> (created by Claude Code).
-func resolveWorktreePath(mainRoot, name string) (string, error) {
-	candidates := []string{
-		worktreeDir(mainRoot, name),
-		filepath.Join(mainRoot, ".claude", "worktrees", name),
-	}
-	for _, c := range candidates {
-		if info, err := os.Stat(c); err == nil && info.IsDir() {
-			return c, nil
-		}
-	}
-	return "", fmt.Errorf("worktree %q not found in %s or %s; create it with: magebox worktree create %s",
-		name, candidates[0], candidates[1], name)
-}
-
-// worktreeLocalConfig transforms a .magebox.yaml document into a worktree-specific
-// .magebox.local.yaml: it appends ".<suffix>" to the project name and inserts
-// ".<suffix>" before the TLD of every domain host, preserving the original
-// comments and layout.
-func worktreeLocalConfig(src []byte, suffix string) ([]byte, error) {
-	var root yaml.Node
-	if err := yaml.Unmarshal(src, &root); err != nil {
-		return nil, fmt.Errorf("failed to parse %s: %w", config.ConfigFileName, err)
-	}
-
-	if len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
-		return nil, fmt.Errorf("%s: unexpected document structure", config.ConfigFileName)
-	}
-	doc := root.Content[0]
-
-	if nameNode := mappingValue(doc, "name"); nameNode != nil {
-		nameNode.Value += "." + suffix
-	}
-
-	if domainsNode := mappingValue(doc, "domains"); domainsNode != nil && domainsNode.Kind == yaml.SequenceNode {
-		for _, item := range domainsNode.Content {
-			if item.Kind != yaml.MappingNode {
-				continue
-			}
-			if hostNode := mappingValue(item, "host"); hostNode != nil {
-				hostNode.Value = suffixHostBeforeTLD(hostNode.Value, suffix)
-			}
-		}
-	}
-
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(&root); err != nil {
-		return nil, fmt.Errorf("failed to encode local config: %w", err)
-	}
-	if err := enc.Close(); err != nil {
-		return nil, fmt.Errorf("failed to encode local config: %w", err)
-	}
-	return buf.Bytes(), nil
-}
-
-// mappingValue returns the value node for key in a YAML mapping node, or nil.
-func mappingValue(m *yaml.Node, key string) *yaml.Node {
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
-		}
-	}
-	return nil
-}
-
-// suffixHostBeforeTLD inserts ".<suffix>" before the final label (the TLD) of host:
-// "shop.localhost" + "b2b-case" -> "shop.b2b-case.localhost". A host with no dot is
-// treated as a bare TLD, so the suffix is prepended: "localhost" -> "b2b-case.localhost".
-func suffixHostBeforeTLD(host, suffix string) string {
-	idx := strings.LastIndex(host, ".")
-	if idx == -1 {
-		return suffix + "." + host
-	}
-	return host[:idx] + "." + suffix + host[idx:]
 }
 
 // projectFullyRunning reports whether all essential services for the project

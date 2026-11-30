@@ -162,7 +162,7 @@ Pass a single argument to open a git worktree of the project:
 magebox open b2b-case
 ```
 
-MageBox looks for the worktree in `../worktrees/<project>-<worktree>` (created by [`magebox worktree create`](#magebox-worktree)) and then in `.claude/worktrees/<worktree>` (created by Claude Code). It runs the same setup as `magebox worktree create` before opening the shop, skipping every step that is already done. The worktree is therefore repaired if something is missing.
+MageBox opens the worktree in `.claude/worktrees/<worktree>`, the location used by [`magebox worktree create`](#magebox-worktree) and by Claude Code. Before opening the shop it checks the worktree's setup and repairs what is missing: dependencies, `env.php`, the running project, the database copy and the search index. These checks take a second or two. The slower Magento checks (`setup:db:status` and `app:config:status`) only run when the checked-out commit, `composer.lock`, `app/etc/config.php` or `env.php` changed since they last passed.
 
 ---
 
@@ -184,24 +184,39 @@ All three commands work from the main project and from inside any of its worktre
 magebox worktree create b2b-case                 # new branch b2b-case from the current HEAD
 magebox worktree create hotfix release/2.4       # check out an existing branch
 magebox worktree create b2b-case --no-open       # do not open the browser
+magebox worktree create qa --strip @development  # copy sales, quotes, logs etc. without data
 ```
 
-The worktree is created in `../worktrees/<project>-<name>`, relative to the main project. For `~/boxes/mystore`, that is `~/boxes/worktrees/mystore-b2b-case`. Without a `[branch]`, MageBox checks out the branch `<name>`, or creates it from the current HEAD if it does not exist.
+The worktree is created in `.claude/worktrees/<name>` inside the main project, the same location Claude Code uses. For `~/boxes/mystore`, that is `~/boxes/mystore/.claude/worktrees/b2b-case`. MageBox adds `/.claude/worktrees/` to `.git/info/exclude` if it is not ignored yet, so the main project's `git status` stays clean. Without a `[branch]`, MageBox checks out the branch `<name>`, or creates it from the current HEAD if it does not exist.
 
 MageBox then sets the worktree up as its own project:
 
 | Step | What happens |
 |------|--------------|
-| Project config | Writes `.magebox.local.yaml`. `.<name>` is appended to the project `name` (`mystore` becomes `mystore.b2b-case`) and inserted before the TLD of every `host` (`mystore.test` becomes `mystore.b2b-case.test`). The file is added to `.git/info/exclude`. |
-| Dependencies | Copies `vendor/`, `auth.json`, `pub/media` and every `node_modules/` directory from the main project. On APFS, btrfs and XFS this is a copy-on-write clone: it is instant and uses no extra disk space. `generated/`, `var/` and `pub/static` are not copied, because Magento rebuilds them. |
-| Composer | Runs `composer install` only when the worktree's `composer.lock` differs from the main project's. |
-| `app/etc/env.php` | Derived from the main project's `env.php` on every run, so the crypt key and other settings stay the same. MageBox changes the database name, the cache `id_prefix` and the search index prefix, and rewrites hosts to the worktree hosts. For every domain it writes the base URL (`base_url`, `base_link_url`) and an empty cookie domain into the scope that domain serves: the store or website of its `store_code`, or the default scope. Settings in `env.php` take precedence over the database, so production URLs in a copied database are never used. Then `app:config:import` runs if Magento reports changed configuration. Do not edit the worktree's `env.php` by hand, because it is overwritten on every run. |
-| Database | The database named in the main project's `env.php` is copied unchanged into the worktree database (`mystore_b2b_case`), with a progress indicator. Tables that cannot be dumped (for example a table left in the data dictionary without its data) are skipped and reported. If a copy fails or is interrupted, the next run drops the incomplete database and copies it again. |
+| Project config | Writes `.magebox.local.yaml`. `.<name>` is appended to the project `name` (`mystore` becomes `mystore.b2b-case`) and inserted before the TLD of every `host` (`mystore.test` becomes `mystore.b2b-case.test`). [`database_name`](config-options.md#database-name) is set to `mystore_b2b_case`, so `magebox db` commands use the worktree database. The file is added to `.git/info/exclude`. |
+| Dependencies | Copies `vendor/`, `auth.json`, `pub/media` and every `node_modules/` directory from the main project. On APFS, btrfs and XFS this is a copy-on-write clone: it is instant and uses no extra disk space. `generated/`, `var/` and `pub/static` are not copied, because Magento rebuilds them. Each dependency is copied only once: packages you add or remove in the worktree stay that way. |
+| Composer | Runs `composer install` when `vendor/` does not hold exactly the packages in the worktree's own `composer.lock`, for example after checking out a branch with other packages. |
+| `app/etc/env.php` | Derived from the main project's `env.php` on every run, so the crypt key and other settings stay the same. MageBox changes the database name, the cache `id_prefix` and the search index prefix, and rewrites hosts to the worktree hosts. For every domain it writes the base URL (`base_url`, `base_link_url`), empty `base_static_url` and `base_media_url` (so Magento derives them from the base URL instead of using a CDN URL from the database) and an empty cookie domain into the scope that domain serves: the store or website of its `store_code`, or the default scope. The default scope, used by the admin, always gets the first domain if no domain serves it, and a custom admin URL is turned off. Settings in `env.php` take precedence over the database, so production URLs in a copied database are never used. Then `app:config:import` runs if Magento reports changed configuration. Do not edit the worktree's `env.php` by hand, because it is overwritten on every run. |
+| Database | The database named in the main project's `env.php` is copied unchanged into the worktree database (`mystore_b2b_case`), with a progress indicator. Tables that cannot be dumped (for example a table left in the data dictionary without its data) are skipped and reported. With `--strip`, the tables you name are created empty. If a copy fails, the next run drops the incomplete database and copies it again. Ctrl-C stops the copy, also inside the database container, and removes the incomplete database. |
 | Magento | Runs `setup:upgrade` if `setup:db:status` reports pending changes. Builds the `catalogsearch_fulltext` index if the worktree has no search indexes yet. |
 
 The worktree uses the same Docker services as the main project (MySQL, OpenSearch, Redis and so on). It is isolated through its own database, index prefix and cache prefix.
 
 Every step checks the current state first. Running `create` (or `magebox open <name>`) again only redoes what is missing. An existing database with tables is never overwritten.
+
+`--strip` takes a comma-separated list of table patterns, with `*` as wildcard, and groups. Use it to make the copy of a large database faster:
+
+| Group | Tables copied without data |
+|-------|---------------------------|
+| `@log` | `report_event`, `report_viewed_product_*`, `report_compared_product_*`, `customer_visitor`, `customer_log`, `cron_schedule`, `magento_logging_event*`, `adminnotification_inbox` |
+| `@sessions` | `session`, `persistent_session`, `oauth_nonce`, `admin_user_session` |
+| `@queue` | `queue_message`, `queue_message_status`, `magento_bulk`, `magento_operation` |
+| `@search` | `search_query`, `catalogsearch_recommendations` |
+| `@quotes` | `quote`, `quote_*` |
+| `@sales` | orders, invoices, shipments, credit memos, payment transactions and sales aggregates (`sales_order_status*` and `sales_sequence_*` are kept) |
+| `@development` | all of the above |
+
+For example `--strip @development,mailchimp_*` also leaves out the data of a third-party module's tables. The strip list is remembered, so a copy that is redone after a failure uses it too.
 
 #### `magebox worktree list`
 

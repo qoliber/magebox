@@ -17,7 +17,8 @@ const (
 // Config represents the merged configuration from .magebox and .magebox.local
 type Config struct {
 	Name          string             `yaml:"name"`
-	Type          string             `yaml:"type,omitempty"` // Project type: "magento" (default) or "laravel"
+	Database      string             `yaml:"database_name,omitempty"` // Overrides the database name derived from Name
+	Type          string             `yaml:"type,omitempty"`          // Project type: "magento" (default) or "laravel"
 	Domains       []Domain           `yaml:"domains"`
 	PHP           string             `yaml:"php"`
 	PHPINI        map[string]string  `yaml:"php_ini,omitempty"`
@@ -381,6 +382,12 @@ func (c *Config) Validate() error {
 	if c.PHP == "" {
 		return &ValidationError{Field: "php", Message: "php version is required"}
 	}
+	if c.Database != "" && !validDatabaseName.MatchString(c.Database) {
+		return &ValidationError{
+			Field:   "database_name",
+			Message: fmt.Sprintf("database_name %q is not valid, it may only contain letters, digits and underscores (max 64)", c.Database),
+		}
+	}
 	for i, d := range c.Domains {
 		if !validStoreTypes[d.StoreType] {
 			return &ValidationError{
@@ -393,12 +400,17 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// DatabaseName returns the sanitized database name.
-// Hyphens and dots (worktree projects are named "<project>.<worktree>") are
-// replaced with underscores, as they need quoting in MySQL identifiers.
+// DatabaseName returns the database name: database_name when set, otherwise
+// the project name with hyphens replaced, as MySQL doesn't handle them well.
 func (c *Config) DatabaseName() string {
-	return strings.NewReplacer("-", "_", ".", "_").Replace(c.Name)
+	if c.Database != "" {
+		return c.Database
+	}
+	return strings.ReplaceAll(c.Name, "-", "_")
 }
+
+// validDatabaseName matches unquoted MySQL identifiers MageBox can safely use.
+var validDatabaseName = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
 
 // ValidationError represents a configuration validation error
 type ValidationError struct {
