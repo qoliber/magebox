@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,6 +65,10 @@ func fetchReleases(client *http.Client, url string) ([]string, error) {
 	return versions, nil
 }
 
+// errNoComposerJSON means a release has no readable composer.json, so its PHP
+// requirement is unknown and the release is skipped.
+var errNoComposerJSON = errors.New("release has no composer.json")
+
 // fetchMinPHP returns the minimum PHP minor version required by the release
 // tagged version, read from its composer.json ("" when it cannot be determined).
 func fetchMinPHP(client *http.Client, urlPattern, version string) (string, error) {
@@ -73,6 +78,9 @@ func fetchMinPHP(client *http.Client, urlPattern, version string) (string, error
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return "", errNoComposerJSON
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("composer.json for v%s returned HTTP %d", version, resp.StatusCode)
 	}

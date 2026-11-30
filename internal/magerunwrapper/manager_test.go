@@ -25,6 +25,8 @@ type fakeGitHub struct {
 	requests atomic.Int32
 	offline  atomic.Bool
 	delay    time.Duration
+	missing  map[string]bool // tags whose composer.json returns 404
+	paths    sync.Map        // path → *atomic.Int32
 }
 
 func newFakeGitHub(t *testing.T, releases []string, phpReq map[string]string) *fakeGitHub {
@@ -33,6 +35,8 @@ func newFakeGitHub(t *testing.T, releases []string, phpReq map[string]string) *f
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.requests.Add(1)
 		time.Sleep(f.delay)
+		c, _ := f.paths.LoadOrStore(r.URL.Path, new(atomic.Int32))
+		c.(*atomic.Int32).Add(1)
 		if f.offline.Load() {
 			http.Error(w, "offline", http.StatusServiceUnavailable)
 			return
@@ -46,6 +50,8 @@ func newFakeGitHub(t *testing.T, releases []string, phpReq map[string]string) *f
 			}
 			out = append(out, map[string]any{"tag_name": "99.0.0-rc1", "prerelease": true})
 			_ = json.NewEncoder(w).Encode(out)
+		case len(parts) == 2 && parts[1] == "composer.json" && f.missing[parts[0]]:
+			http.NotFound(w, r)
 		case len(parts) == 2 && parts[1] == "composer.json":
 			_ = json.NewEncoder(w).Encode(map[string]any{"require": map[string]string{"php": f.phpReq[parts[0]]}})
 		case len(parts) == 2 && parts[1] == "phar":
@@ -56,6 +62,13 @@ func newFakeGitHub(t *testing.T, releases []string, phpReq map[string]string) *f
 	}))
 	t.Cleanup(f.server.Close)
 	return f
+}
+
+func (f *fakeGitHub) count(path string) int32 {
+	if c, ok := f.paths.Load(path); ok {
+		return c.(*atomic.Int32).Load()
+	}
+	return 0
 }
 
 func newTestManager(t *testing.T, gh *fakeGitHub) (*Manager, string) {
@@ -113,7 +126,6 @@ func TestResolveSelectsNewestCompatibleReleasePerPHP(t *testing.T) {
 		{"8.2.10", "10.1.0"},
 		{"8.1", "9.5.1"},
 		{"", "10.1.0"}, // unknown PHP → newest
-		{"7.4", legacyVersion},
 	}
 	for _, tt := range tests {
 		t.Run("php "+tt.php, func(t *testing.T) {
@@ -315,5 +327,65 @@ func TestResolveConcurrentFirstRuns(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(pharDir, pharFileName(mapping.Version))); err != nil {
 			t.Errorf("phar %s for PHP %s missing: %v", mapping.Version, php, err)
 		}
+	}
+}
+
+func TestResolveNoCompatibleReleaseIsAnError(t *testing.T) {
+	// Only the legacy release supports PHP 7.4, but it must not be used for
+	// Magento >= 2.4.5 (or an unknown Magento version).
+	m, _ := newTestManager(t, defaultGitHub(t))
+	if path, err := m.Resolve(ResolveOptions{PHPVersion: "7.4", MageBoxVersion: "2.3.0"}); err == nil {
+		t.Errorf("expected an error, got %s", path)
+	}
+}
+
+func TestResolveSkipsReleaseWithoutComposerJSON(t *testing.T) {
+	gh := defaultGitHub(t)
+	gh.missing = map[string]bool{"10.1.0": true}
+	m, _ := newTestManager(t, gh)
+	if got := resolveVersion(t, m, ResolveOptions{PHPVersion: "8.5", MageBoxVersion: "2.3.0"}); got != "10.0.0" {
+		t.Errorf("got %s, want 10.0.0", got)
+	}
+}
+
+func TestResolveCachesRejectedReleaseRequirements(t *testing.T) {
+	gh := defaultGitHub(t)
+	m, _ := newTestManager(t, gh)
+	resolveVersion(t, m, ResolveOptions{PHPVersion: "8.1", MageBoxVersion: "2.2.0"}) // rejects 10.1.0 and 10.0.0
+
+	resolveVersion(t, m, ResolveOptions{PHPVersion: "8.1", MageBoxVersion: "2.3.0"})
+	for _, tag := range []string{"10.1.0", "10.0.0", "9.5.1"} {
+		if n := gh.count("/" + tag + "/composer.json"); n != 1 {
+			t.Errorf("composer.json for %s fetched %d times, want 1", tag, n)
+		}
+	}
+}
+
+func TestResolveBacksOffWhileOffline(t *testing.T) {
+	gh := defaultGitHub(t)
+	m, _ := newTestManager(t, gh)
+	resolveVersion(t, m, ResolveOptions{PHPVersion: "8.5", MageBoxVersion: "2.2.0"})
+
+	// MageBox was upgraded, but GitHub is unreachable.
+	gh.offline.Store(true)
+	resolveVersion(t, m, ResolveOptions{PHPVersion: "8.5", MageBoxVersion: "2.3.0"})
+	before := gh.requests.Load()
+	if got := resolveVersion(t, m, ResolveOptions{PHPVersion: "8.5", MageBoxVersion: "2.3.0"}); got != "10.1.0" {
+		t.Fatalf("got %s, want 10.1.0", got)
+	}
+	if after := gh.requests.Load(); after != before {
+		t.Errorf("made %d network requests during backoff, want 0", after-before)
+	}
+}
+
+func TestResolveOfflinePrefersKnownCompatiblePhar(t *testing.T) {
+	gh := defaultGitHub(t)
+	m, pharDir := newTestManager(t, gh)
+	resolveVersion(t, m, ResolveOptions{PHPVersion: "8.1", MageBoxVersion: "2.3.0"}) // 9.5.1, min 8.0 known
+	writePhar(t, pharDir, "10.1.0")                                                  // left by old MageBox, requirement unknown
+
+	gh.offline.Store(true)
+	if got := resolveVersion(t, m, ResolveOptions{PHPVersion: "8.0", MageBoxVersion: "2.3.0"}); got != "9.5.1" {
+		t.Errorf("got %s, want 9.5.1", got)
 	}
 }

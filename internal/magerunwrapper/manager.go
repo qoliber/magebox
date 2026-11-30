@@ -3,6 +3,7 @@ package magerunwrapper
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,6 +28,9 @@ const WrapperName = "magerun2"
 
 // unknownPHPKey is the index key used when the PHP version cannot be determined.
 const unknownPHPKey = "unknown"
+
+// retryBackoff is how long GitHub lookups are skipped after a failed one.
+const retryBackoff = time.Hour
 
 // Manager handles n98-magerun2 phar lifecycle and wrapper script installation.
 type Manager struct {
@@ -111,30 +115,49 @@ func (m *Manager) Resolve(opts ResolveOptions) (string, error) {
 	if hasCurrent && !m.pharExists(current.Version) {
 		hasCurrent = false
 	}
+	cachedFallback := func() (string, bool) {
+		if hasCurrent {
+			return m.pharPath(current.Version), true
+		}
+		if cached := bestCachedVersion(pharDir, idx, php); cached != "" {
+			return m.pharPath(cached), true
+		}
+		return "", false
+	}
 
-	version, minPHP, err := m.selectRelease(php, idx)
+	// A recent lookup failed: don't wait for the network again yet.
+	if time.Now().Before(idx.RetryAfter) {
+		if path, ok := cachedFallback(); ok {
+			return path, nil
+		}
+	}
+
+	version, err := m.selectRelease(php, idx)
 	var path string
 	if err == nil {
 		path, err = m.ensurePhar(version)
 	}
 	if err != nil {
 		// Offline or GitHub unavailable: keep working with what is cached.
-		if hasCurrent {
-			return m.pharPath(current.Version), nil
-		}
-		if cached := bestCachedVersion(pharDir, idx, php); cached != "" {
-			return m.pharPath(cached), nil
+		if fallback, ok := cachedFallback(); ok {
+			idx.RetryAfter = time.Now().Add(retryBackoff)
+			m.saveIndex(pharDir, idx)
+			return fallback, nil
 		}
 		return "", fmt.Errorf("could not determine n98-magerun2 version for PHP %s: %w", key, err)
 	}
 
 	idx.PHP[key] = phpMapping{Version: version, ResolvedBy: opts.MageBoxVersion}
-	idx.MinPHP[version] = minPHP
+	idx.RetryAfter = time.Time{}
 	m.prune(pharDir, idx)
+	m.saveIndex(pharDir, idx)
+	return path, nil
+}
+
+func (m *Manager) saveIndex(pharDir string, idx *index) {
 	if err := idx.save(pharDir); err != nil {
 		_, _ = fmt.Fprintf(m.progress, "Warning: could not save magerun2 index: %v\n", err)
 	}
-	return path, nil
 }
 
 // upToDate returns the phar mapped to key when it exists and was resolved by
@@ -147,42 +170,60 @@ func (m *Manager) upToDate(idx *index, key, mageboxVersion string) (string, bool
 	return m.pharPath(mapping.Version), true
 }
 
-// selectRelease returns the newest stable release (and its minimum PHP
-// version) that runs on php. Falls back to the legacy release when no listed
-// release is compatible.
-func (m *Manager) selectRelease(php string, idx *index) (string, string, error) {
+// selectRelease returns the newest stable release that runs on php. The
+// minimum PHP version of every release looked up is cached in idx, so later
+// lookups only fetch composer.json for new releases.
+func (m *Manager) selectRelease(php string, idx *index) (string, error) {
 	releases, err := fetchReleases(m.httpClient, m.releasesURL)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	for _, version := range releases {
 		minPHP, known := idx.MinPHP[version]
 		if !known {
 			minPHP, err = fetchMinPHP(m.httpClient, m.composerURL, version)
-			if err != nil {
-				return "", "", err
+			if errors.Is(err, errNoComposerJSON) {
+				continue
 			}
+			if err != nil {
+				return "", err
+			}
+			idx.MinPHP[version] = minPHP
 		}
 		if phpSatisfies(php, minPHP) {
-			return version, minPHP, nil
+			return version, nil
 		}
 	}
-	return legacyVersion, "7.4", nil
+	// The legacy release is not an option here: it does not support Magento >= 2.4.5.
+	return "", fmt.Errorf("no n98-magerun2 release supports PHP %s", php)
 }
 
-// bestCachedVersion returns the newest non-legacy cached phar whose recorded
-// PHP requirement is met by php, or "" if there is none.
+// bestCachedVersion returns the newest non-legacy cached phar that runs on
+// php. Phars whose PHP requirement is known to be met are preferred over phars
+// with an unknown requirement (left behind by older MageBox versions).
+// Returns "" if there is none.
 func bestCachedVersion(pharDir string, idx *index, php string) string {
-	var best string
+	var bestKnown, bestUnknown string
 	for _, version := range cachedVersions(pharDir) {
-		if version == legacyVersion || !phpSatisfies(php, idx.MinPHP[version]) {
+		if version == legacyVersion {
 			continue
 		}
-		if best == "" || compareVersions(version, best) > 0 {
-			best = version
+		minPHP, known := idx.MinPHP[version]
+		if !phpSatisfies(php, minPHP) {
+			continue
+		}
+		best := &bestUnknown
+		if known {
+			best = &bestKnown
+		}
+		if *best == "" || compareVersions(version, *best) > 0 {
+			*best = version
 		}
 	}
-	return best
+	if bestKnown != "" {
+		return bestKnown
+	}
+	return bestUnknown
 }
 
 // cachedVersions lists the versions of all phars present in pharDir.
@@ -204,14 +245,13 @@ func cachedVersions(pharDir string) []string {
 
 // prune removes cached phars that no PHP mapping uses any more. The legacy
 // release is kept because it is selected by Magento version, not PHP version.
+// Their PHP requirements stay cached in idx.MinPHP.
 func (m *Manager) prune(pharDir string, idx *index) {
 	for _, version := range cachedVersions(pharDir) {
 		if version == legacyVersion || idx.referenced(version) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(pharDir, pharFileName(version))); err == nil {
-			delete(idx.MinPHP, version)
-		}
+		_ = os.Remove(filepath.Join(pharDir, pharFileName(version)))
 	}
 }
 

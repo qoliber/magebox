@@ -259,7 +259,10 @@ n98-magerun2 raises its minimum PHP version over time (10.x needs PHP 8.2), and 
 - After that, every invocation on that PHP version is fully offline. Switching a project between PHP versions switches phars without downloading anything.
 - After a MageBox upgrade, each PHP version's choice is made again on its next use, so newer magerun2 releases are picked up without manual steps.
 - Phars that no PHP version uses any more are removed. The 7.5.0 legacy phar is kept.
-- If GitHub cannot be reached, MageBox falls back to an already downloaded phar that is compatible with your PHP version.
+- If GitHub cannot be reached, MageBox falls back to an already downloaded phar that is compatible with your PHP version, and skips further GitHub lookups for an hour so that working offline stays fast.
+- A release is chosen for Magento 2.4.5+ only if it supports your PHP version; MageBox never falls back to 7.5.0 there. If no release supports your PHP version, magerun2 reports an error.
+
+**Known limitation:** the choice for a PHP version is only revisited after a MageBox upgrade. If you start using a brand-new PHP version before n98-magerun2 fully supports it, the release chosen at that moment is kept until your next MageBox upgrade.
 
 `magebox check` lists the installed phars and which PHP versions use them.
 

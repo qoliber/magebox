@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const indexFileName = "index.json"
@@ -21,8 +22,11 @@ type phpMapping struct {
 type index struct {
 	// PHP maps a PHP minor version ("8.5") to the selected magerun2 release.
 	PHP map[string]phpMapping `json:"php"`
-	// MinPHP records the minimum PHP minor version of each downloaded release.
+	// MinPHP caches the minimum PHP minor version of each release looked up.
 	MinPHP map[string]string `json:"min_php"`
+	// RetryAfter suppresses GitHub lookups after a failed one, so that
+	// working offline does not make every magerun2 call wait for the network.
+	RetryAfter time.Time `json:"retry_after,omitempty"`
 }
 
 func loadIndex(pharDir string) *index {
