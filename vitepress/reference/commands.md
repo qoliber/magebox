@@ -552,7 +552,7 @@ When called without a command name, an interactive TUI menu is shown listing all
 
 ### Magerun2
 
-MageBox automatically manages n98-magerun2 — no manual installation required. The correct version is downloaded on first use based on your Magento version, then installed permanently.
+MageBox automatically manages n98-magerun2 — no manual installation required. The right release for your Magento and PHP version is downloaded on first use.
 
 ```bash
 magerun2 cache:flush
@@ -570,14 +570,14 @@ magebox sys:info             # → magerun2 sys:info
 
 MageBox verifies the command exists in magerun2 before forwarding. The project's configured PHP version is automatically used. Custom commands defined in `.magebox.yaml` take priority over magerun2 commands.
 
-**Version selection** is based on the Magento version detected from `composer.lock`:
+**Version selection** is based on the Magento version from `composer.lock` and the project's PHP version (including `.magebox.local.yaml` overrides):
 
-| Magento version | n98-magerun2 |
-|-----------------|--------------|
-| 2.4.0 – 2.4.4  | 7.5.0 |
-| 2.4.5 and up   | Latest |
+| Situation | n98-magerun2 |
+|-----------|--------------|
+| Magento 2.4.0 – 2.4.4 | 7.5.0 |
+| Magento 2.4.5 and up | Newest release whose PHP requirement your PHP version meets (e.g. 10.x on PHP ≥ 8.2, 9.x on PHP 8.1) |
 
-The phar is installed in `~/.magebox/magerun/` and never re-downloaded automatically. To update: `rm ~/.magebox/magerun/n98-magerun2-*.phar`.
+The release is chosen once per PHP minor version and remembered in `~/.magebox/magerun/index.json`, so switching PHP versions just switches phars, without network access. After a MageBox upgrade the choice is made again on next use, so you pick up newer magerun2 releases automatically. Phars no PHP version uses any more are removed. If GitHub is unreachable, an already downloaded compatible phar is used.
 
 ## Database Commands
 
