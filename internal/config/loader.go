@@ -188,6 +188,9 @@ func (l *Loader) merge(main, local *Config) *Config {
 	if local.Type != "" {
 		result.Type = local.Type
 	}
+	if local.Database != "" {
+		result.Database = local.Database
+	}
 	if local.PHP != "" {
 		result.PHP = local.PHP
 	}
