@@ -90,13 +90,26 @@ func (m *Manager) Resolve(opts ResolveOptions) (string, error) {
 		key = unknownPHPKey
 	}
 
+	// Fast path, lock-free: the index is replaced atomically, so it can be
+	// read while another process updates it.
 	idx := loadIndex(pharDir)
+	if path, ok := m.upToDate(idx, key, opts.MageBoxVersion); ok {
+		return path, nil
+	}
+
+	// Slow path: serialise with other magerun2 invocations, then re-read the
+	// index, since another process may have resolved this PHP version meanwhile.
+	// Without a lock, resolving still works; only concurrent updates may race.
+	if unlock, err := lockDir(pharDir); err == nil {
+		defer unlock()
+	}
+	idx = loadIndex(pharDir)
+	if path, ok := m.upToDate(idx, key, opts.MageBoxVersion); ok {
+		return path, nil
+	}
 	current, hasCurrent := idx.PHP[key]
 	if hasCurrent && !m.pharExists(current.Version) {
 		hasCurrent = false
-	}
-	if hasCurrent && current.ResolvedBy == opts.MageBoxVersion {
-		return m.pharPath(current.Version), nil
 	}
 
 	version, minPHP, err := m.selectRelease(php, idx)
@@ -122,6 +135,16 @@ func (m *Manager) Resolve(opts ResolveOptions) (string, error) {
 		_, _ = fmt.Fprintf(m.progress, "Warning: could not save magerun2 index: %v\n", err)
 	}
 	return path, nil
+}
+
+// upToDate returns the phar mapped to key when it exists and was resolved by
+// the running MageBox version.
+func (m *Manager) upToDate(idx *index, key, mageboxVersion string) (string, bool) {
+	mapping, ok := idx.PHP[key]
+	if !ok || mapping.ResolvedBy != mageboxVersion || !m.pharExists(mapping.Version) {
+		return "", false
+	}
+	return m.pharPath(mapping.Version), true
 }
 
 // selectRelease returns the newest stable release (and its minimum PHP

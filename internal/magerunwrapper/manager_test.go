@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"qoliber/magebox/internal/platform"
 )
@@ -22,6 +24,7 @@ type fakeGitHub struct {
 	phpReq   map[string]string // tag → require.php
 	requests atomic.Int32
 	offline  atomic.Bool
+	delay    time.Duration
 }
 
 func newFakeGitHub(t *testing.T, releases []string, phpReq map[string]string) *fakeGitHub {
@@ -29,6 +32,7 @@ func newFakeGitHub(t *testing.T, releases []string, phpReq map[string]string) *f
 	f := &fakeGitHub{releases: releases, phpReq: phpReq}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.requests.Add(1)
+		time.Sleep(f.delay)
 		if f.offline.Load() {
 			http.Error(w, "offline", http.StatusServiceUnavailable)
 			return
@@ -268,5 +272,48 @@ func TestInstalled(t *testing.T) {
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("Installed() = %v, want %v", got, want)
+	}
+}
+
+func TestResolveConcurrentFirstRuns(t *testing.T) {
+	gh := defaultGitHub(t)
+	gh.delay = 20 * time.Millisecond // widen the window between reading and saving the index
+	m, pharDir := newTestManager(t, gh)
+
+	phpVersions := []string{"8.1", "8.2", "8.4", "8.5", "8.0", "8.3"}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(phpVersions))
+	for _, php := range phpVersions {
+		wg.Add(1)
+		go func(php string) {
+			defer wg.Done()
+			// A separate Manager per goroutine mimics separate magerun2 processes.
+			pm := *m
+			path, err := pm.Resolve(ResolveOptions{PHPVersion: php, MageBoxVersion: "2.3.0"})
+			if err != nil {
+				errs <- fmt.Errorf("PHP %s: %w", php, err)
+				return
+			}
+			if _, err := os.Stat(path); err != nil {
+				errs <- fmt.Errorf("PHP %s: resolved phar missing: %w", php, err)
+			}
+		}(php)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	idx := loadIndex(pharDir)
+	for _, php := range phpVersions {
+		mapping, ok := idx.PHP[php]
+		if !ok {
+			t.Errorf("mapping for PHP %s lost", php)
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(pharDir, pharFileName(mapping.Version))); err != nil {
+			t.Errorf("phar %s for PHP %s missing: %v", mapping.Version, php, err)
+		}
 	}
 }
