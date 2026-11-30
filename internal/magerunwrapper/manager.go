@@ -97,7 +97,7 @@ func (m *Manager) Resolve(opts ResolveOptions) (string, error) {
 		return path, nil
 	}
 
-	// Slow path: serialise with other magerun2 invocations, then re-read the
+	// Slow path: serialize with other magerun2 invocations, then re-read the
 	// index, since another process may have resolved this PHP version meanwhile.
 	// Without a lock, resolving still works; only concurrent updates may race.
 	if unlock, err := lockDir(pharDir); err == nil {
