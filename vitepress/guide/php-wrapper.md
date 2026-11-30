@@ -241,8 +241,142 @@ magerun2 cache:flush
 
 # The wrapper:
 # 1. Walks up from $PWD to find the project directory
-# 2. Reads the Magento version from composer.lock
-# 3. Ensures the correct phar is downloaded (once, then installed)
+# 2. Reads the Magento version from composer.lock and the PHP version from .magebox.yaml
+# 3. Picks the phar for that PHP version (downloaded once, then reused offline)
+# 4. Executes via ~/.magebox/bin/php for correct PHP version
+```
+
+### Version Selection
+
+| Situation | n98-magerun2 |
+|-----------|--------------|
+| Magento 2.4.0 – 2.4.4 | 7.5.0 (legacy series) |
+| Magento 2.4.5 and up | Newest release whose PHP requirement your PHP version meets |
+
+n98-magerun2 raises its minimum PHP version over time (10.x needs PHP 8.2), and newer PHP versions need newer releases (PHP 8.5 support arrived in 9.5.0). MageBox therefore selects a release **per PHP minor version**:
+
+- The first time magerun2 runs on a PHP version, MageBox looks up the newest stable release whose `composer.json` PHP requirement is met, downloads it, and records the choice in `~/.magebox/magerun/index.json`.
+- After that, every invocation on that PHP version is fully offline. Switching a project between PHP versions switches phars without downloading anything.
+- After a MageBox upgrade, each PHP version's choice is made again on its next use, so newer magerun2 releases are picked up without manual steps.
+- Phars that no PHP version uses any more are removed. The 7.5.0 legacy phar is kept.
+- If GitHub cannot be reached, MageBox falls back to an already downloaded phar that is compatible with your PHP version.
+
+`magebox check` lists the installed phars and which PHP versions use them.
+
+### Usage Examples
+
+```bash
+# Automatic version switching
+cd /path/to/project1  # php: "8.2" in .magebox.yaml
+php -v
+# PHP 8.2.x ...
+
+cd /path/to/project2  # php: "8.3" in .magebox.yaml
+php -v
+# PHP 8.3.x ...
+
+# Works in subdirectories
+cd /path/to/project/app/code/Vendor/Module
+php -v
+# Still uses PHP version from /path/to/project/.magebox.yaml
+
+# Magento commands
+php bin/magento cache:flush
+php bin/magento setup:di:compile  # Uses unlimited memory
+```
+
+## Composer Wrapper
+
+The Composer wrapper at `~/.magebox/bin/composer` leverages the PHP wrapper:
+
+- Finds the real Composer binary (skipping the wrapper itself)
+- Executes Composer using the PHP wrapper
+- Ensures Composer runs with the correct PHP version
+
+### How It Works
+
+```bash
+# When you run:
+composer install
+
+# The wrapper executes:
+~/.magebox/bin/php /path/to/real/composer install
+```
+
+### Usage Examples
+
+```bash
+cd /path/to/project
+composer install          # Uses project's PHP version
+composer require vendor/package
+composer update --dry-run
+
+# All Composer commands automatically use correct PHP
+composer diagnose
+composer validate
+```
+
+::: tip
+The `magebox composer` command was removed in v0.12.5. Just use `composer` directly - the wrapper handles everything automatically.
+:::
+
+## Blackfire Wrapper
+
+The Blackfire wrapper at `~/.magebox/bin/blackfire` handles profiling commands:
+
+- Intercepts `blackfire run php ...` commands
+- Replaces `php` argument with the project's PHP binary
+- Passes other commands through to real Blackfire CLI
+
+### How It Works
+
+```bash
+# When you run:
+blackfire run php bin/magento cache:flush
+
+# The wrapper executes:
+/usr/bin/blackfire run /opt/homebrew/Cellar/php@8.2/8.2.x/bin/php -d memory_limit=-1 bin/magento cache:flush
+```
+
+### Usage Examples
+
+```bash
+cd /path/to/project
+
+# Profile Magento commands
+blackfire run php bin/magento setup:di:compile
+blackfire run php bin/magento indexer:reindex
+
+# Profile custom scripts
+blackfire run php script.php
+
+# Non-profiling commands pass through
+blackfire version
+blackfire config
+blackfire agent:start
+```
+
+### Blackfire with Ignore Exit Status
+
+```bash
+# Profile commands that may exit non-zero
+blackfire --ignore-exit-status run php bin/magento some:command
+```
+
+## magerun2 Wrapper
+
+The magerun2 wrapper at `~/.magebox/bin/magerun2` automatically manages the correct n98-magerun2 version for your project. No manual installation or version management required.
+
+### How It Works
+
+```bash
+# When you run:
+magerun2 cache:flush
+
+# The wrapper:
+# 1. Walks up from $PWD to find the project directory
+# 2. Reads the Magento version from composer.lock and the PHP version from .magebox.yaml
+# 3. Picks the phar for that PHP version (downloaded once, then reused offline)
 # 4. Executes via ~/.magebox/bin/php for correct PHP version
 ```
 

@@ -5,6 +5,12 @@ All notable changes to MageBox will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **magerun2 Matches the Project's PHP Version** - MageBox downloaded the newest n98-magerun2 once and then used it forever, for every PHP version. On PHP 8.5 an old 9.4.0 phar printed deprecation warnings on every command, and 10.x would break on PHP 8.1 because it needs PHP 8.2. MageBox now chooses a release per PHP minor version: the newest release whose PHP requirement is met, read from that release's `composer.json`. The choice is stored in `~/.magebox/magerun/index.json`, so later runs and switching PHP versions need no network access. After a MageBox upgrade the choice is made again on next use, and phars that are no longer used are removed. If GitHub is unreachable, a cached compatible phar is used. `magebox check` shows which phar each PHP version uses.
+
 ## [2.2.2] - 2026-11-16
 
 ### Added

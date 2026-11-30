@@ -483,11 +483,19 @@ func runCheck(cmd *cobra.Command, args []string) error {
 	}
 	printCheckResult(results[len(results)-1])
 
-	if cached := magerunMgr.CachedVersion(); cached != "" {
+	if installed := magerunMgr.Installed(); len(installed) > 0 {
+		var parts []string
+		for _, phar := range installed {
+			if len(phar.UsedFor) > 0 {
+				parts = append(parts, fmt.Sprintf("%s (%s)", phar.Version, strings.Join(phar.UsedFor, ", ")))
+			} else {
+				parts = append(parts, phar.Version)
+			}
+		}
 		results = append(results, checkResult{
 			name:    "Phar",
 			status:  "ok",
-			message: fmt.Sprintf("n98-magerun2 %s installed", cached),
+			message: "n98-magerun2 " + strings.Join(parts, "; "),
 		})
 	} else {
 		results = append(results, checkResult{
