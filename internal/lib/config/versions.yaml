@@ -104,10 +104,14 @@ magento:
 mageos:
   package: "mage-os/project-community-edition"
   versions:
-    - version: "4.0.0"
-      name: "MageOS 4.0.0 (Latest)"
+    - version: "4.1.0"
+      name: "MageOS 4.1.0 (Latest)"
       php: ["8.5", "8.4", "8.3"]
       default: true
+      base: "2.4.9"
+    - version: "4.0.0"
+      name: "MageOS 4.0.0"
+      php: ["8.5", "8.4", "8.3"]
       base: "2.4.9"
     - version: "3.6.0"
       name: "MageOS 3.6.0"
