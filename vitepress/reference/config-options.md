@@ -16,6 +16,18 @@ name: mystore
 
 ---
 
+### database_name
+
+**Optional** | `string`
+
+The project's database. Defaults to the `name` with hyphens replaced by underscores (`my-store` uses `my_store`). Letters, digits and underscores only. [`magebox worktree create`](commands.md#magebox-worktree) sets it in a worktree's `.magebox.local.yaml`, so each worktree has its own database.
+
+```yaml
+database_name: mystore_b2b_case
+```
+
+---
+
 ### type
 
 `string` | Default: `"magento"`
