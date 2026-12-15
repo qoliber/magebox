@@ -5,6 +5,17 @@ All notable changes to MageBox will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`magebox worktree create/list/remove`** - One command creates a git worktree in `.claude/worktrees/<name>` and sets it up as a fully isolated project. MageBox writes its own domains and database name, copies dependencies from the main project once as copy-on-write clones, and runs `composer install` when `vendor/` does not match the worktree's `composer.lock`. It copies `env.php` with its own database name, cache prefix, search index prefix, RabbitMQ virtual host and the base URLs of the worktree hosts, per store or website scope, with media and static URLs derived from them. It copies the main project's database unchanged, because `env.php` takes precedence over it. `--strip` copies tables such as orders, quotes and logs without data, which makes copying a large database much faster. A failed copy is dropped and redone on the next run, and Ctrl-C stops the copy inside the database container too. It then runs `setup:upgrade`, `app:config:import` and the search reindex when they are needed. `remove` stops the worktree project and drops its database, search indexes and RabbitMQ virtual host. Every step checks the current state first, so running `create` again repairs a partially set-up worktree.
+- **`database_name` Config Option** - Sets the project's database instead of deriving it from `name`. Worktrees use it to get their own database.
+
+### Changed
+
+- **`magebox open <worktree>` Sets Up the Whole Worktree** - Previously it only wrote `.magebox.local.yaml`, which left a worktree without dependencies, with an empty database and with a search index prefix shared with other projects. It now checks and repairs the worktree's setup before opening it. The slower Magento checks only run when the code or configuration changed since they last passed.
+
 ## [2.2.2] - 2026-11-16
 
 ### Added

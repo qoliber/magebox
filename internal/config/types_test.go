@@ -347,3 +347,33 @@ func TestServices_GetDatabaseService(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_DatabaseName(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"hyphens replaced", Config{Name: "my-store"}, "my_store"},
+		{"dots kept for existing projects", Config{Name: "my.store"}, "my.store"},
+		{"database_name wins", Config{Name: "my-store.qa", Database: "my_store_qa"}, "my_store_qa"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.DatabaseName(); got != tt.want {
+				t.Errorf("DatabaseName() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestConfig_ValidateDatabaseName(t *testing.T) {
+	base := Config{Name: "shop", PHP: "8.3", Domains: []Domain{{Host: "shop.test"}}}
+	for db, wantErr := range map[string]bool{"": false, "shop_qa": false, "shop-qa": true, "shop.qa": true, "a`b": true} {
+		cfg := base
+		cfg.Database = db
+		if err := cfg.Validate(); (err != nil) != wantErr {
+			t.Errorf("database_name %q: err = %v, wantErr %v", db, err, wantErr)
+		}
+	}
+}
