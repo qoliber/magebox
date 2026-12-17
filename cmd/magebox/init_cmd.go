@@ -28,11 +28,16 @@ var initCmd = &cobra.Command{
 }
 
 func init() {
-	initCmd.Flags().StringVar(&initProjectType, "type", config.ProjectTypeMagento, "Project type: \"magento\" or \"laravel\"")
+	initCmd.Flags().StringVar(&initProjectType, "type", config.ProjectTypeMagento, "Project type: \"magento\", \"laravel\" or \"wordpress\"")
 	rootCmd.AddCommand(initCmd)
 }
 
 func runInit(cmd *cobra.Command, args []string) error {
+	// Checked before any prompt, so a typo does not cost the answers.
+	if !config.ValidProjectType(initProjectType) {
+		return fmt.Errorf("unknown project type %q, expected one of: %s", initProjectType, strings.Join(config.ProjectTypes, ", "))
+	}
+
 	cwd, err := getCwd()
 	if err != nil {
 		return err

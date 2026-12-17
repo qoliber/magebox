@@ -25,12 +25,16 @@ Project type. Controls default document root detection and Magento-specific beha
 ```yaml
 type: magento   # default
 type: laravel   # Laravel project
+type: wordpress # WordPress site
 ```
 
 | Value | Document root default | Notes |
 |-------|----------------------|-------|
 | `magento` | `pub` | Enables Magento-specific commands |
 | `laravel` | `public` | Skips Magento-specific setup steps |
+| `wordpress` | project directory | Uses the project directory when `wp-load.php` is in it, otherwise discovers Bedrock's `web/`. See [WordPress Support](/guide/wordpress) |
+
+Any other value is rejected when the configuration is loaded.
 
 ---
 
@@ -55,7 +59,7 @@ domains:
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `host` | string | required | Domain name. Letters, digits, hyphens and dots, optionally starting with `*.` |
-| `root` | string | `pub` | Document root relative to project |
+| `root` | string | depends on `type` | Document root relative to project. When it is not set, MageBox uses the first of `pub`, `public`, `web`, `htdocs` and `httpdocs` that exists, then the default for the project type (see [type](#type)) |
 | `ssl` | boolean | `true` | Enable HTTPS |
 | `store_code` | string | *(none)* | Magento store or website code. Sets `MAGE_RUN_CODE` for this host only when given. Letters, digits and underscores, starting with a letter, as Magento requires |
 | `store_type` | string | `store` | What the code refers to: `store` or `website`. Sets `MAGE_RUN_TYPE` |

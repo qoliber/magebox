@@ -64,6 +64,7 @@ export default defineConfig({
             { text: 'Quick Start', link: '/guide/quick-start' },
             { text: 'Bootstrap', link: '/guide/bootstrap' },
             { text: 'Laravel Support', link: '/guide/laravel' },
+            { text: 'WordPress Support', link: '/guide/wordpress' },
             { text: 'Common Workflows', link: '/guide/workflows' },
             { text: 'Hyvä Theme', link: '/guide/hyva' }
           ]
@@ -183,6 +184,7 @@ export default defineConfig({
             { text: 'Quick Start', link: '/guide/quick-start' },
             { text: 'Bootstrap', link: '/guide/bootstrap' },
             { text: 'Laravel Support', link: '/guide/laravel' },
+            { text: 'WordPress Support', link: '/guide/wordpress' },
             { text: 'Common Workflows', link: '/guide/workflows' },
             { text: 'Hyvä Theme', link: '/guide/hyva' }
           ]

@@ -40,6 +40,13 @@ Interactively prompts for the PHP version. The default is derived from the proje
 **Arguments:**
 - `name` - Project name (optional, defaults to directory name)
 
+**Options:**
+- `--type` - Project type: `magento` (default), `laravel` or `wordpress`. See [Laravel Support](/guide/laravel) and [WordPress Support](/guide/wordpress)
+
+```bash
+magebox init --type wordpress
+```
+
 ---
 
 ### `magebox start`
@@ -1419,7 +1426,7 @@ magebox domain add api.store.test --root=pub --ssl=false
 **Options:**
 - `--store-code` - Magento store or website code (sets `MAGE_RUN_CODE` for this host)
 - `--store-type` - What the code refers to: `store` (default) or `website` (sets `MAGE_RUN_TYPE`)
-- `--root` - Document root relative to project (default: `pub`)
+- `--root` - Document root relative to project (default: discovered, then `pub` for Magento, `public` for Laravel, the project directory for WordPress)
 - `--ssl` - Enable SSL for the domain (default: `true`)
 
 Automatically generates SSL certificate, creates nginx vhost, and reloads nginx.

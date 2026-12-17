@@ -619,6 +619,10 @@ func (e *PHPNotInstalledError) Error() string {
 func (m *Manager) Init(projectPath string, projectName string, projectType string, phpVersion string) error {
 	configPath := filepath.Join(projectPath, config.ConfigFileName)
 
+	if !config.ValidProjectType(projectType) {
+		return fmt.Errorf("unknown project type %q, expected one of: %s", projectType, strings.Join(config.ProjectTypes, ", "))
+	}
+
 	// Check if file already exists
 	if _, err := os.Stat(configPath); err == nil {
 		return fmt.Errorf("%s file already exists", config.ConfigFileName)
@@ -647,31 +651,28 @@ func (m *Manager) Init(projectPath string, projectName string, projectType strin
 	} else if defaults.Redis {
 		services.WriteString("  redis: true\n")
 	}
-	if defaults.OpenSearch != "" {
+	// WordPress has no use for a search engine or message queue out of the
+	// box, and the global defaults are chosen with Magento in mind.
+	if defaults.OpenSearch != "" && projectType != config.ProjectTypeWordPress {
 		services.WriteString(fmt.Sprintf("  opensearch: \"%s\"\n", defaults.OpenSearch))
 	}
-	if defaults.RabbitMQ {
+	if defaults.RabbitMQ && projectType != config.ProjectTypeWordPress {
 		services.WriteString("  rabbitmq: true\n")
 	}
 	if defaults.Mailpit {
 		services.WriteString("  mailpit: true\n")
 	}
 
-	var content string
-	if projectType == config.ProjectTypeLaravel {
-		content = fmt.Sprintf(`name: %s
-type: laravel
-domains:
-  - host: %s
-php: "%s"
-%s`, projectName, domain, phpVersion, services.String())
-	} else {
-		content = fmt.Sprintf(`name: %s
-domains:
-  - host: %s
-php: "%s"
-%s`, projectName, domain, phpVersion, services.String())
+	// Magento is the default type and is left out of the file.
+	typeLine := ""
+	if projectType != "" && projectType != config.ProjectTypeMagento {
+		typeLine = "type: " + projectType + "\n"
 	}
+	content := fmt.Sprintf(`name: %s
+%sdomains:
+  - host: %s
+php: "%s"
+%s`, projectName, typeLine, domain, phpVersion, services.String())
 
 	return os.WriteFile(configPath, []byte(content), 0644)
 }

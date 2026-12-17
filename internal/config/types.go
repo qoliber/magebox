@@ -10,14 +10,46 @@ import (
 
 // Project types
 const (
-	ProjectTypeMagento = "magento"
-	ProjectTypeLaravel = "laravel"
+	ProjectTypeMagento   = "magento"
+	ProjectTypeLaravel   = "laravel"
+	ProjectTypeWordPress = "wordpress"
 )
+
+// ProjectTypes lists every supported project type, in the order help texts
+// and error messages show them.
+var ProjectTypes = []string{ProjectTypeMagento, ProjectTypeLaravel, ProjectTypeWordPress}
+
+// ValidProjectType reports whether t is a supported project type. An empty
+// value is valid and means "magento".
+func ValidProjectType(t string) bool {
+	if t == "" {
+		return true
+	}
+	for _, known := range ProjectTypes {
+		if t == known {
+			return true
+		}
+	}
+	return false
+}
+
+// defaultRootForType returns the document root a project type uses when no
+// root is configured and none can be discovered.
+func defaultRootForType(projectType string) string {
+	switch projectType {
+	case ProjectTypeLaravel:
+		return "public"
+	case ProjectTypeWordPress:
+		return "."
+	default:
+		return "pub"
+	}
+}
 
 // Config represents the merged configuration from .magebox and .magebox.local
 type Config struct {
 	Name          string             `yaml:"name"`
-	Type          string             `yaml:"type,omitempty"` // Project type: "magento" (default) or "laravel"
+	Type          string             `yaml:"type,omitempty"` // Project type: "magento" (default), "laravel" or "wordpress"
 	Domains       []Domain           `yaml:"domains"`
 	PHP           string             `yaml:"php"`
 	PHPINI        map[string]string  `yaml:"php_ini,omitempty"`
@@ -54,12 +86,14 @@ func (c *Config) IsLaravel() bool {
 	return c.GetType() == ProjectTypeLaravel
 }
 
+// IsWordPress returns true if this is a WordPress project
+func (c *Config) IsWordPress() bool {
+	return c.GetType() == ProjectTypeWordPress
+}
+
 // GetDefaultRoot returns the default document root for this project type
 func (c *Config) GetDefaultRoot() string {
-	if c.GetType() == ProjectTypeLaravel {
-		return "public"
-	}
-	return "pub"
+	return defaultRootForType(c.GetType())
 }
 
 // TestingConfig represents the testing configuration
@@ -286,10 +320,7 @@ func (d *Domain) GetRootForType(projectType string) string {
 	if d.Root != "" {
 		return d.Root
 	}
-	if projectType == ProjectTypeLaravel {
-		return "public"
-	}
-	return "pub"
+	return defaultRootForType(projectType)
 }
 
 // webrootCandidates lists common webroot directories in priority order.
@@ -297,20 +328,29 @@ func (d *Domain) GetRootForType(projectType string) string {
 var webrootCandidates = []string{"pub", "public", "web", "htdocs", "httpdocs"}
 
 // GetRootForProject returns the document root, auto-discovering it from the
-// project directory when no explicit root is configured. It checks for common
-// webroot directories (pub, public, web, htdocs, httpdocs) and returns the
-// first one that exists. Falls back to the project-type default.
+// project directory when no explicit root is configured. A WordPress project
+// whose core sits in the project directory itself is served from there. Then
+// it checks for common webroot directories (pub, public, web, htdocs,
+// httpdocs) and returns the first one that exists, which finds Bedrock's
+// web/. Falls back to the project-type default.
 func (d *Domain) GetRootForProject(projectPath, projectType string) string {
 	if d.Root != "" {
 		return d.Root
 	}
+	if projectType == ProjectTypeWordPress && isWordPressRoot(projectPath) {
+		return "."
+	}
 	if detected := discoverRoot(projectPath); detected != "" {
 		return detected
 	}
-	if projectType == ProjectTypeLaravel {
-		return "public"
-	}
-	return "pub"
+	return defaultRootForType(projectType)
+}
+
+// isWordPressRoot reports whether dir holds WordPress core itself, as a
+// classic installation does.
+func isWordPressRoot(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, "wp-load.php"))
+	return err == nil && !info.IsDir()
 }
 
 // discoverRoot checks for common webroot directories inside projectPath
@@ -355,6 +395,13 @@ func (c *Config) HasMultiStore() bool {
 func (c *Config) Validate() error {
 	if c.Name == "" {
 		return &ValidationError{Field: "name", Message: "name is required"}
+	}
+	// An unknown type would otherwise get the Magento vhost without a word.
+	if !ValidProjectType(c.Type) {
+		return &ValidationError{
+			Field:   "type",
+			Message: fmt.Sprintf("%q is not a valid project type, expected one of: %s", c.Type, strings.Join(ProjectTypes, ", ")),
+		}
 	}
 	if len(c.Domains) == 0 {
 		return &ValidationError{Field: "domains", Message: "at least one domain is required"}
