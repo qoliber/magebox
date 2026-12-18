@@ -2,9 +2,11 @@
 
 This directory contains the Nginx vhost configuration template used by MageBox.
 
-## Template File
+## Template Files
 
 - `vhost.conf.tmpl` - Nginx vhost configuration template for Magento 2
+- `vhost-laravel.conf.tmpl` - Vhost for `type: laravel` projects
+- `vhost-wordpress.conf.tmpl` - Vhost for `type: wordpress` projects
 
 ## Available Variables
 

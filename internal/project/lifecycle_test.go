@@ -149,6 +149,100 @@ default_services:
 	}
 }
 
+func TestManager_InitWordPress(t *testing.T) {
+	m, tmpDir := setupTestManager(t)
+	t.Setenv("HOME", tmpDir)
+
+	// Magento-minded global defaults: WordPress should not inherit search or queue
+	mageboxDir := filepath.Join(tmpDir, ".magebox")
+	if err := os.MkdirAll(mageboxDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	globalConfig := `default_services:
+  mysql: "8.4"
+  valkey: true
+  opensearch: "2.19"
+  rabbitmq: true
+  mailpit: true
+`
+	if err := os.WriteFile(filepath.Join(mageboxDir, "config.yaml"), []byte(globalConfig), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	projectPath := filepath.Join(tmpDir, "myblog")
+	if err := os.MkdirAll(projectPath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Init(projectPath, "myblog", config.ProjectTypeWordPress, "8.3"); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+
+	content, err := os.ReadFile(filepath.Join(projectPath, config.ConfigFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contentStr := string(content)
+
+	for _, want := range []string{"type: wordpress", `mysql: "8.4"`, "valkey: true", "mailpit: true"} {
+		if !strings.Contains(contentStr, want) {
+			t.Errorf("config should contain %q, got:\n%s", want, contentStr)
+		}
+	}
+	for _, unwanted := range []string{"opensearch", "rabbitmq"} {
+		if strings.Contains(contentStr, unwanted) {
+			t.Errorf("WordPress config should not contain %q, got:\n%s", unwanted, contentStr)
+		}
+	}
+
+	// The written file must load and validate as a WordPress project
+	cfg, err := config.LoadFromPath(projectPath)
+	if err != nil {
+		t.Fatalf("written config does not load: %v", err)
+	}
+	if !cfg.IsWordPress() {
+		t.Errorf("GetType() = %q, want wordpress", cfg.GetType())
+	}
+}
+
+func TestManager_InitTypeLine(t *testing.T) {
+	tests := []struct {
+		projectType string
+		wantLine    bool
+	}{
+		{config.ProjectTypeMagento, false},
+		{config.ProjectTypeLaravel, true},
+		{config.ProjectTypeWordPress, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.projectType, func(t *testing.T) {
+			m, tmpDir := setupTestManager(t)
+			t.Setenv("HOME", tmpDir)
+			if err := m.Init(tmpDir, "proj", tt.projectType, "8.3"); err != nil {
+				t.Fatalf("Init failed: %v", err)
+			}
+			content, err := os.ReadFile(filepath.Join(tmpDir, config.ConfigFileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(string(content), "\ntype: "); got != tt.wantLine {
+				t.Errorf("type line present = %v, want %v, got:\n%s", got, tt.wantLine, content)
+			}
+		})
+	}
+}
+
+func TestManager_InitUnknownType(t *testing.T) {
+	m, tmpDir := setupTestManager(t)
+	t.Setenv("HOME", tmpDir)
+
+	if err := m.Init(tmpDir, "proj", "symfony", "8.3"); err == nil {
+		t.Fatal("Init should reject an unknown project type")
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, config.ConfigFileName)); !os.IsNotExist(err) {
+		t.Errorf("no %s should be written for an unknown type", config.ConfigFileName)
+	}
+}
+
 func TestManager_InitAlreadyExists(t *testing.T) {
 	m, tmpDir := setupTestManager(t)
 
