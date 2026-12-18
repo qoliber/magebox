@@ -669,6 +669,54 @@ TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
 
 echo ""
 echo "========================================"
+echo "=== SECTION 12e: WordPress Project ==="
+echo "========================================"
+
+# A classic WordPress checkout: core files in the project directory itself
+WP_DIR=/root/wp-project
+rm -rf "$WP_DIR"
+mkdir -p "$WP_DIR/wp-content/uploads"
+cd "$WP_DIR"
+echo "<?php" > wp-load.php
+echo "<?php" > index.php
+
+wp_root_is_project_dir() {
+    magebox config --json | tr -d "[:space:]" | grep -qF "\"root\":\".\""
+}
+
+wp_vhost_file() {
+    ls "$HOME"/.magebox/nginx/vhosts/wp-project-*.conf 2>/dev/null | grep -v upstream | head -1
+}
+
+wp_vhost_is_wordpress() {
+    local f
+    f=$(wp_vhost_file)
+    [[ -n "$f" ]] || return 1
+    grep -q "(WordPress)" "$f" &&
+        grep -qF "root $WP_DIR;" "$f" &&
+        grep -qF "client_max_body_size 64m;" "$f" &&
+        ! grep -q "MAGE_ROOT" "$f"
+}
+
+run_test "magebox init rejects an unknown --type" "magebox init --type bogus wp-project </dev/null" true
+run_test "no config written for an unknown --type" "test ! -f .magebox.yaml"
+run_test "magebox init --type wordpress" "magebox init --type wordpress wp-project </dev/null"
+run_test "config declares type: wordpress" "grep -q \"^type: wordpress\" .magebox.yaml"
+run_test "config leaves out opensearch and rabbitmq" "! grep -qE \"opensearch|rabbitmq\" .magebox.yaml"
+run_test "document root is the project directory" "wp_root_is_project_dir"
+run_test "magebox start (WordPress)" "magebox start 2>&1"
+run_test "WordPress vhost generated" "wp_vhost_is_wordpress"
+run_test "magebox stop (WordPress)" "magebox stop 2>&1"
+
+# An unknown type in the config file is refused, not served as Magento
+sed -i "s/^type: wordpress/type: WordPress/" .magebox.yaml
+run_test "unknown type in .magebox.yaml is rejected" "magebox config --json" true
+
+cd /root
+rm -rf "$WP_DIR"
+
+echo ""
+echo "========================================"
 echo "=== SECTION 13: PHP Detection ==="
 echo "========================================"
 
