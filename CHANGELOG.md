@@ -5,6 +5,20 @@ All notable changes to MageBox will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-18
+
+### Added
+
+- **WordPress Project Type** - `type: wordpress`, and `magebox init --type wordpress`, run a WordPress site with the same native PHP-FPM, nginx, SSL and Docker services as a Magento project. A classic installation, with `wp-load.php` in the project directory, is served from the project directory itself. A Bedrock project is served from its `web/` directory. The new WordPress vhost supports pretty permalinks and lets WordPress generate `robots.txt`. It accepts uploads up to 64 MB to match the PHP-FPM limits, where nginx's default refused media uploads over 1 MB, and never runs PHP from `wp-content/uploads` or Bedrock's `app/uploads`. `init` leaves OpenSearch and RabbitMQ out of a WordPress configuration. See the new [WordPress Support](https://magebox.dev/guide/wordpress) guide. Thanks to John O'Rourke for the proposal. ([#172](https://github.com/qoliber/magebox/pull/172), [#147](https://github.com/qoliber/magebox/issues/147))
+
+### Changed
+
+- **Unknown Project Types Are Rejected** - A `type` that MageBox does not know, such as a misspelled `Laravel`, was accepted without a warning and served with the Magento vhost. `magebox start` and the other commands that load the project configuration now refuse it and list the supported types: `magento`, `laravel` and `wordpress`. `magebox init --type` checks the value before asking any questions. ([#172](https://github.com/qoliber/magebox/pull/172))
+
+### Fixed
+
+- **`make lint` Installs golangci-lint v2** - When golangci-lint was missing, `make lint` installed v1, which refuses the repository's v2 configuration. ([#172](https://github.com/qoliber/magebox/pull/172))
+
 ## [2.2.4] - 2026-12-15
 
 ### Added
