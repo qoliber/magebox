@@ -9,6 +9,7 @@ Usage:
   python3 scripts/update_versions.py --magento 2.4.8-p5
   python3 scripts/update_versions.py --mageos 2.2.1
   python3 scripts/update_versions.py --mageos 2.2.1 --base 2.4.8
+  python3 scripts/update_versions.py --mageos 2.3.0 --base 2.4.8 --php 8.4,8.3,8.2
   python3 scripts/update_versions.py --magento 2.4.8-p5 --mageos 2.2.1
 """
 
@@ -221,7 +222,8 @@ def add_magento_version(data: CommentedMap, new_ver: str) -> bool:
     return True
 
 
-def add_mageos_version(data: CommentedMap, new_ver: str, override_base: str | None) -> bool:
+def add_mageos_version(data: CommentedMap, new_ver: str, override_base: str | None,
+                       override_php: list[str] | None = None) -> bool:
     """
     Insert *new_ver* into the mageos.versions list.  Returns True if added.
     """
@@ -232,6 +234,8 @@ def add_mageos_version(data: CommentedMap, new_ver: str, override_base: str | No
         return False
 
     php, base = mageos_php_and_base(new_ver, versions, override_base)
+    if override_php:
+        php = override_php
 
     is_latest = all(
         not is_newer(e["version"], new_ver, "mageos") for e in versions
@@ -257,7 +261,8 @@ def add_mageos_version(data: CommentedMap, new_ver: str, override_base: str | No
 # Main
 # ---------------------------------------------------------------------------
 
-def update_file(path: Path, magento_ver: str | None, mageos_ver: str | None, base: str | None) -> bool:
+def update_file(path: Path, magento_ver: str | None, mageos_ver: str | None, base: str | None,
+                php: list[str] | None = None) -> bool:
     yaml = YAML()
     yaml.preserve_quotes = True
     yaml.width = 120
@@ -272,7 +277,7 @@ def update_file(path: Path, magento_ver: str | None, mageos_ver: str | None, bas
         changed |= add_magento_version(data, magento_ver)
 
     if mageos_ver:
-        changed |= add_mageos_version(data, mageos_ver, base)
+        changed |= add_mageos_version(data, mageos_ver, base, php)
 
     if changed:
         with path.open("w") as fh:
@@ -294,6 +299,12 @@ def main() -> None:
         help="Base Magento version for the MageOS release (e.g. 2.4.8). "
              "Inferred automatically when not provided.",
     )
+    parser.add_argument(
+        "--php",
+        metavar="VERSIONS",
+        help="Comma-separated PHP versions for the MageOS release, newest first (e.g. 8.4,8.3,8.2). "
+             "Inferred automatically when not provided.",
+    )
     args = parser.parse_args()
 
     if not args.magento and not args.mageos:
@@ -302,6 +313,14 @@ def main() -> None:
 
     if args.base and not args.mageos:
         parser.error("--base only applies when --mageos is also given")
+    if args.php and not args.mageos:
+        parser.error("--php only applies when --mageos is also given")
+
+    php = None
+    if args.php:
+        php = [v.strip() for v in args.php.split(",") if v.strip()]
+        if not all(re.fullmatch(r"\d+\.\d+", v) for v in php):
+            parser.error(f"--php expects versions like 8.4,8.3,8.2, got {args.php!r}")
 
     any_changed = False
     for path in VERSION_FILES:
@@ -309,7 +328,7 @@ def main() -> None:
             print(f"WARNING: {path} not found – skipping.", file=sys.stderr)
             continue
         print(f"\nProcessing {path}:")
-        any_changed |= update_file(path, args.magento, args.mageos, args.base)
+        any_changed |= update_file(path, args.magento, args.mageos, args.base, php)
 
     if any_changed:
         print("\nDone – version files updated.")

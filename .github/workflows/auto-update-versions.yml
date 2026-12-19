@@ -70,12 +70,14 @@ jobs:
               | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-p[0-9]+)?$' | sort -V | tail -20)
             KNOWN_MAGENTO=$(sed -n '/^magento:/,/^[^ ]/p' lib/templates/config/versions.yaml \
               | grep -oP "$KNOWN_VER_REGEX" | sort -V)
+            # Collect every missing tag, oldest first. Keeping only the highest
+            # would leave an older release behind for good once a newer one exists.
             for tag in $MAGENTO_TAGS; do
               if version_gte "$tag" "$MIN_MAGENTO" && ! echo "$KNOWN_MAGENTO" | grep -qx "$tag"; then
-                NEW_MAGENTO="$tag"  # keep last (highest) tag
+                NEW_MAGENTO="${NEW_MAGENTO:+$NEW_MAGENTO }$tag"
               fi
             done
-            [ -n "$NEW_MAGENTO" ] && echo "Detected new Magento version: $NEW_MAGENTO" || echo "Magento: no new versions"
+            [ -n "$NEW_MAGENTO" ] && echo "Detected new Magento versions: $NEW_MAGENTO" || echo "Magento: no new versions"
           fi
 
           if [ -n "$MAGEOS_INPUT" ]; then
@@ -90,75 +92,117 @@ jobs:
               | grep -oP "$KNOWN_VER_REGEX" | sort -V)
             for tag in $MAGEOS_TAGS; do
               if version_gte "$tag" "$MIN_MAGEOS" && ! echo "$KNOWN_MAGEOS" | grep -qx "$tag"; then
-                NEW_MAGEOS="$tag"
+                NEW_MAGEOS="${NEW_MAGEOS:+$NEW_MAGEOS }$tag"
               fi
             done
-            [ -n "$NEW_MAGEOS" ] && echo "Detected new MageOS version: $NEW_MAGEOS" || echo "MageOS: no new versions"
+            [ -n "$NEW_MAGEOS" ] && echo "Detected new MageOS versions: $NEW_MAGEOS" || echo "MageOS: no new versions"
           fi
 
           echo "new_magento=$NEW_MAGENTO" >> "$GITHUB_OUTPUT"
           echo "new_mageos=$NEW_MAGEOS"   >> "$GITHUB_OUTPUT"
 
-      - name: Resolve MageOS base Magento version
-        id: resolve_base
-        if: steps.detect.outputs.new_mageos != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          MAGEOS_VER="${{ steps.detect.outputs.new_mageos }}"
-          OVERRIDE_BASE="${{ inputs.base }}"
-
-          if [ -n "$OVERRIDE_BASE" ]; then
-            echo "Using manually specified base: $OVERRIDE_BASE"
-            echo "base=$OVERRIDE_BASE" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # Extract major.minor from the new MageOS version
-          MAGEOS_MINOR=$(echo "$MAGEOS_VER" | cut -d. -f1-2)
-
-          # Use Python to reliably extract the base version for the same major.minor series.
-          # This avoids fragile line-offset assumptions when parsing the YAML file.
-          EXISTING_BASE=$(python3 -c "import re,sys; f=open('lib/templates/config/versions.yaml'); c=f.read(); f.close(); minor=sys.argv[1]; m=re.search(r'version: \"'+re.escape(minor)+r'\.[^\"]*\".*?base: \"([^\"]+)\"',c,re.DOTALL); print(m.group(1) if m else '')" "$MAGEOS_MINOR")
-
-          if [ -n "$EXISTING_BASE" ]; then
-            echo "Inferred base from same major.minor series: $EXISTING_BASE"
-            echo "base=$EXISTING_BASE" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # Try GitHub release notes for the new version
-          RELEASE_BODY=$(gh api "repos/mage-os/mageos-magento2/releases/tags/${MAGEOS_VER}" \
-            --jq '.body' 2>/dev/null || echo "")
-          RELEASE_BASE=$(echo "$RELEASE_BODY" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-p[0-9]+)?' | head -1)
-
-          if [ -n "$RELEASE_BASE" ]; then
-            echo "Inferred base from release notes: $RELEASE_BASE"
-            echo "base=$RELEASE_BASE" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # Fall back to the latest known Magento version in the registry
-          FALLBACK=$(grep -oP 'version: "\K[0-9]+\.[0-9]+\.[0-9]+(-p[0-9]+)?(?=")' \
-            lib/templates/config/versions.yaml | head -1)
-          FALLBACK="${FALLBACK:-2.4.8}"
-          echo "Falling back to latest known Magento version: $FALLBACK"
-          echo "base=$FALLBACK" >> "$GITHUB_OUTPUT"
-
       - name: Update version YAML files
         id: update
         if: steps.detect.outputs.new_magento != '' || steps.detect.outputs.new_mageos != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_MAGENTO: ${{ steps.detect.outputs.new_magento }}
+          NEW_MAGEOS: ${{ steps.detect.outputs.new_mageos }}
+          OVERRIDE_BASE: ${{ inputs.base }}
         run: |
-          ARGS=""
-          [ -n "${{ steps.detect.outputs.new_magento }}" ] && ARGS="$ARGS --magento ${{ steps.detect.outputs.new_magento }}"
-          [ -n "${{ steps.detect.outputs.new_mageos }}"  ] && ARGS="$ARGS --mageos ${{ steps.detect.outputs.new_mageos }}"
-          [ -n "${{ steps.resolve_base.outputs.base }}"  ] && ARGS="$ARGS --base ${{ steps.resolve_base.outputs.base }}"
+          set -euo pipefail
 
-          python3 scripts/update_versions.py $ARGS
+          # The MageOS package metadata states the base Magento version
+          # (extra.magento_version) and the supported PHP versions (require.php)
+          # of every release. Everything else below is a guess.
+          curl -fsSL https://repo.mage-os.org/p2/mage-os/product-community-edition.json -o mageos-packages.json \
+            || echo '{}' > mageos-packages.json
+
+          # Prints "<base> <php,php,php>" for one MageOS release, or nothing
+          package_metadata() {
+            python3 - "$1" <<'PY'
+          import json, re, sys
+          ver = sys.argv[1]
+          try:
+              entries = json.load(open("mageos-packages.json"))["packages"]["mage-os/product-community-edition"]
+          except (KeyError, ValueError):
+              sys.exit(0)
+          for e in entries:
+              if e.get("version") != ver:
+                  continue
+              base = e.get("extra", {}).get("magento_version", "")
+              m = re.fullmatch(r"(\d+\.\d+\.\d+)(-p\d+)?", base)
+              php = sorted(set(re.findall(r"(\d+\.\d+)", e.get("require", {}).get("php", ""))),
+                           key=lambda v: tuple(map(int, v.split("."))), reverse=True)
+              if m and php:
+                  print(m.group(1), ",".join(php))
+          PY
+          }
+
+          # Prints the base Magento version for one MageOS release
+          resolve_base() {
+            local mageos_ver="$1" minor existing release_body release_base fallback
+
+            # Only a single, manually given MageOS version can take the base input
+            if [ -n "$OVERRIDE_BASE" ] && [ "$(echo "$NEW_MAGEOS" | wc -w)" -eq 1 ]; then
+              echo "Using manually specified base: $OVERRIDE_BASE" >&2
+              echo "$OVERRIDE_BASE"
+              return
+            fi
+
+            # Same major.minor series already in the registry
+            minor=$(echo "$mageos_ver" | cut -d. -f1-2)
+            existing=$(python3 -c "import re,sys; f=open('lib/templates/config/versions.yaml'); c=f.read(); f.close(); minor=sys.argv[1]; m=re.search(r'version: \"'+re.escape(minor)+r'\.[^\"]*\".*?base: \"([^\"]+)\"',c,re.DOTALL); print(m.group(1) if m else '')" "$minor")
+            if [ -n "$existing" ]; then
+              echo "MageOS $mageos_ver: base $existing from the $minor series" >&2
+              echo "$existing"
+              return
+            fi
+
+            # GitHub release notes for the version
+            release_body=$(gh api "repos/mage-os/mageos-magento2/releases/tags/${mageos_ver}" --jq '.body' 2>/dev/null || echo "")
+            release_base=$(echo "$release_body" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-p[0-9]+)?' | head -1 || true)
+            if [ -n "$release_base" ]; then
+              echo "MageOS $mageos_ver: base $release_base from the release notes" >&2
+              echo "$release_base"
+              return
+            fi
+
+            # Latest known Magento version in the registry
+            fallback=$(grep -oP 'version: "\K[0-9]+\.[0-9]+\.[0-9]+(-p[0-9]+)?(?=")' lib/templates/config/versions.yaml | head -1 || true)
+            fallback="${fallback:-2.4.8}"
+            echo "MageOS $mageos_ver: falling back to base $fallback" >&2
+            echo "$fallback"
+          }
+
+          # Oldest first, so each version's series is in the registry before
+          # the next one looks it up, and the newest ends up marked Latest.
+          for ver in $NEW_MAGENTO; do
+            python3 scripts/update_versions.py --magento "$ver"
+          done
+
+          BASES=""
+          for ver in $NEW_MAGEOS; do
+            meta=$(package_metadata "$ver")
+            if [ -n "$meta" ] && [ -z "$OVERRIDE_BASE" ]; then
+              base="${meta%% *}"
+              php="${meta#* }"
+              echo "MageOS $ver: base $base, PHP $php from the package metadata"
+              python3 scripts/update_versions.py --mageos "$ver" --base "$base" --php "$php"
+            else
+              base=$(resolve_base "$ver")
+              python3 scripts/update_versions.py --mageos "$ver" --base "$base"
+            fi
+            BASES="${BASES:+$BASES }$ver=$base"
+          done
+          echo "mageos_bases=$BASES" >> "$GITHUB_OUTPUT"
 
       - name: Build PR body
         id: pr_body
         if: steps.detect.outputs.new_magento != '' || steps.detect.outputs.new_mageos != ''
+        env:
+          NEW_MAGENTO: ${{ steps.detect.outputs.new_magento }}
+          MAGEOS_BASES: ${{ steps.update.outputs.mageos_bases }}
         run: |
           {
             echo "## Automated version update"
@@ -166,13 +210,12 @@ jobs:
             echo "This PR was created automatically by the **Auto-Update Versions** workflow."
             echo ""
             echo "### Changes"
-            if [ -n "${{ steps.detect.outputs.new_magento }}" ]; then
-              echo "- **Magento Open Source ${{ steps.detect.outputs.new_magento }}** added"
-            fi
-            if [ -n "${{ steps.detect.outputs.new_mageos }}" ]; then
-              BASE="${{ steps.resolve_base.outputs.base }}"
-              echo "- **MageOS ${{ steps.detect.outputs.new_mageos }}** added (base: ${BASE:-auto-detected})"
-            fi
+            for ver in $NEW_MAGENTO; do
+              echo "- **Magento Open Source ${ver}** added"
+            done
+            for pair in $MAGEOS_BASES; do
+              echo "- **MageOS ${pair%%=*}** added (base: ${pair#*=})"
+            done
             echo ""
             echo "### Files changed"
             echo "- \`internal/lib/config/versions.yaml\`"
@@ -194,9 +237,15 @@ jobs:
           MAGENTO_VER="${{ steps.detect.outputs.new_magento }}"
           MAGEOS_VER="${{ steps.detect.outputs.new_mageos }}"
 
+          # Space-separated lists: "2.3.0 3.0.0" -> "2.3.0-3.0.0" and "2.3.0, 3.0.0"
+          MAGENTO_DASHED=$(echo "$MAGENTO_VER" | tr ' ' '-')
+          MAGEOS_DASHED=$(echo "$MAGEOS_VER" | tr ' ' '-')
+          MAGENTO_LIST=$(echo "$MAGENTO_VER" | sed 's/ /, /g')
+          MAGEOS_LIST=$(echo "$MAGEOS_VER" | sed 's/ /, /g')
+
           PARTS=""
-          [ -n "$MAGENTO_VER" ] && PARTS="${PARTS:+$PARTS-}magento-${MAGENTO_VER}"
-          [ -n "$MAGEOS_VER"  ] && PARTS="${PARTS:+$PARTS-}mageos-${MAGEOS_VER}"
+          [ -n "$MAGENTO_VER" ] && PARTS="${PARTS:+$PARTS-}magento-${MAGENTO_DASHED}"
+          [ -n "$MAGEOS_VER"  ] && PARTS="${PARTS:+$PARTS-}mageos-${MAGEOS_DASHED}"
           BRANCH="auto-update-versions/${PARTS}"
 
           # Check if a PR for this exact combination already exists
@@ -213,8 +262,8 @@ jobs:
           git add internal/lib/config/versions.yaml lib/templates/config/versions.yaml
 
           TITLE_PARTS=""
-          [ -n "$MAGENTO_VER" ] && TITLE_PARTS="${TITLE_PARTS:+$TITLE_PARTS, }Magento ${MAGENTO_VER}"
-          [ -n "$MAGEOS_VER"  ] && TITLE_PARTS="${TITLE_PARTS:+$TITLE_PARTS, }MageOS ${MAGEOS_VER}"
+          [ -n "$MAGENTO_VER" ] && TITLE_PARTS="${TITLE_PARTS:+$TITLE_PARTS, }Magento ${MAGENTO_LIST}"
+          [ -n "$MAGEOS_VER"  ] && TITLE_PARTS="${TITLE_PARTS:+$TITLE_PARTS, }MageOS ${MAGEOS_LIST}"
           git commit -m "chore: add ${TITLE_PARTS} to version registry"
 
           git push origin "$BRANCH"
