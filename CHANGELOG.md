@@ -5,6 +5,16 @@ All notable changes to MageBox will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-19
+
+### Added
+
+- **MageOS 3.0.0 and MageOS 2.3.0** - Added to the version registry. Both were released upstream on 2026-05-20 but were missed, so `magebox new` did not offer them. ([#173](https://github.com/qoliber/magebox/pull/173), [#157](https://github.com/qoliber/magebox/issues/157))
+
+### Fixed
+
+- **Version Registry Updates No Longer Skip Releases** - The weekly auto-update workflow added only the newest missing Magento and MageOS release. An older release it skipped once a newer one existed was never added. It now adds every missing release. It also reads each MageOS release's base Magento version and supported PHP versions from the package metadata on repo.mage-os.org, instead of guessing them from neighbouring releases. ([#174](https://github.com/qoliber/magebox/pull/174))
+
 ## [2.3.0] - 2026-12-18
 
 ### Added
