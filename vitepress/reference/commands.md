@@ -588,9 +588,11 @@ The phar is installed in `~/.magebox/magerun/` and never re-downloaded automatic
 
 ## Database Commands
 
+The `db` commands work with every database engine: MySQL, MariaDB and PostgreSQL. They run the engine's own client inside the project's database container (`mysql` or `mariadb`, `mysqldump` or `mariadb-dump`, `psql`, `pg_dump`), so nothing needs to be installed on your machine. A snapshot or export from one engine cannot be imported into another.
+
 ### `magebox db shell`
 
-Open MySQL/MariaDB shell.
+Open the database client on the project's database: `mysql` (or `mariadb` from MariaDB 11.0) or `psql`.
 
 ```bash
 magebox db shell
@@ -686,7 +688,7 @@ Monitor database processes in real time.
 magebox db top
 ```
 
-Uses [innotop](https://github.com/innotop/innotop) when installed for a full-featured TUI, falling back to `mysqladmin processlist` otherwise. Connects to the project's database container automatically.
+For MySQL and MariaDB, uses [innotop](https://github.com/innotop/innotop) when installed for a full-featured TUI, falling back to `mysqladmin processlist` otherwise. For PostgreSQL, shows the client sessions from `pg_stat_activity`, refreshed every two seconds. Connects to the project's database container automatically.
 
 Press `Ctrl+C` to stop.
 
@@ -874,16 +876,16 @@ Shows per-domain access and error logs from `~/.magebox/logs/nginx/`. With multi
 
 ---
 
-### `magebox logs mysql`
+### `magebox logs db`
 
-Stream MySQL/MariaDB Docker container logs.
+Stream the project's database container logs: MySQL, MariaDB or PostgreSQL.
 
 ```bash
-magebox logs mysql          # Stream logs (Ctrl+C to stop)
-magebox logs mysql -n 200   # Show last 200 lines
+magebox logs db          # Stream logs (Ctrl+C to stop)
+magebox logs db -n 200   # Show last 200 lines
 ```
 
-Auto-detects whether the project uses MySQL or MariaDB.
+`magebox logs mysql` still works as an alias.
 
 ---
 
@@ -1166,7 +1168,7 @@ magebox phpmyadmin open
 
 Requires phpMyAdmin to be enabled (otherwise it tells you to run `magebox phpmyadmin enable`). If it is enabled but the container is stopped, it starts the container first and then opens the browser. Returns a clear message if Docker itself is not running.
 
-Run inside a project, it opens that project's database on the server that matches the project's MySQL or MariaDB version. If the phpMyAdmin container does not know that database server yet, for example because it was created before the project was started, it is recreated first. Outside a project it opens the start page.
+Run inside a project, it opens that project's database on the server that matches the project's MySQL or MariaDB version. phpMyAdmin does not support PostgreSQL; in a PostgreSQL project it opens the start page and prints the host, port and credentials to use with a PostgreSQL client instead. If the phpMyAdmin container does not know that database server yet, for example because it was created before the project was started, it is recreated first. Outside a project it opens the start page.
 
 ## Expose Commands
 
@@ -1472,7 +1474,9 @@ you would the configuration files.
 
 `derived` contains `database_name`, `database`, `cache`, `search`, and
 `domains`. Each enabled service endpoint has `service`, `host`, `port`, and,
-when configured, `version`; absent services are `null`. Domains include the
+when configured, `version`; absent services are `null`. The `database`
+endpoint also has `user` and `password`, and its `service` is `mysql`,
+`mariadb` or `postgres`. Domains include the
 resolved `root`, `ssl`, `store_code`, and `store_type`. The database, cache,
 and search selections follow MageBox's usual service precedence. Ports are the
 host ports used by MageBox's shared services, not a check that a service is

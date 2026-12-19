@@ -79,7 +79,7 @@ PHP and Nginx run natively for zero overhead. Stateful services run in Docker fo
 - **Project management** - `init`, `start`, `stop`, `restart`, `status`, `new`
 - **PHP control** - Version switching, per-project INI settings, OPcache, isolated PHP-FPM masters
 - **Database tools** - Shell, import/export with progress bars, snapshots, process monitor
-- **Service logs** - `logs php`, `logs nginx`, `logs mysql`, `logs redis`
+- **Service logs** - `logs php`, `logs nginx`, `logs db`, `logs redis`
 - **Debugging** - Xdebug, Blackfire, Tideways integration
 - **Varnish** - Enable/disable, VCL management, cache purge
 - **SSL** - Automatic certificate generation with local CA

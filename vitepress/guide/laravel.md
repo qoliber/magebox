@@ -22,11 +22,13 @@ This creates a `.magebox.yaml` with `type: laravel` and sets the document root t
 Your `.magebox.yaml` will look like:
 
 ```yaml
+name: myapp
 type: laravel
 domains:
-  - name: myapp.test
+  - host: myapp.test
 php: "8.3"
-mysql: "8.0"
+services:
+  mysql: "8.0"
 ```
 
 ### 3. Start services
@@ -64,16 +66,18 @@ This tells MageBox to use the Laravel nginx vhost template instead of the Magent
 Laravel projects can use the same services as Magento:
 
 ```yaml
+name: myapp
 type: laravel
 domains:
-  - name: myapp.test
+  - host: myapp.test
 php: "8.3"
-mysql: "8.0"
-redis: true
+services:
+  mysql: "8.0"
+  redis: true
 ```
 
 Available services:
-- **MySQL** / **MariaDB** - Database
+- **MySQL** / **MariaDB** / **PostgreSQL** - Database
 - **Redis** / **Valkey** - Cache, sessions, queues
 - **Mailpit** - Email testing
 - **OpenSearch** - Full-text search (Laravel Scout)
@@ -93,14 +97,42 @@ DB_PASSWORD=magebox
 ```
 
 ::: info Port Convention
-MageBox uses version-specific ports: MySQL 8.0 = `33080`, MySQL 8.4 = `33084`. See [Service Ports](/reference/ports) for the full list.
+MageBox uses version-specific ports: MySQL 8.0 = `33080`, MySQL 8.4 = `33084`. See [Service Ports](/reference/ports) for the full list, or run `magebox config --json` to read the project's exact host, port and credentials.
 :::
+
+### PostgreSQL
+
+Laravel projects can use PostgreSQL instead of MySQL:
+
+```yaml
+services:
+  postgres: "18"
+```
+
+MageBox runs PostgreSQL in Docker, like the other databases: one shared container per version (`magebox-postgres-18`), with the data in a Docker volume. `magebox start` starts it and creates the project's database. Supported versions are 15 to 19; the default is 18.
+
+```env
+DB_CONNECTION=pgsql
+DB_HOST=127.0.0.1
+DB_PORT=54318
+DB_DATABASE=myapp
+DB_USERNAME=root
+DB_PASSWORD=magebox
+```
+
+The port is 54300 plus the major version: 54318 for PostgreSQL 18. Set `postgres` in `default_services` in `~/.magebox/config.yaml` to have `magebox init --type laravel` choose PostgreSQL, and to also publish that version on 5432.
+
+Laravel needs PHP's `pdo_pgsql` extension. When the project's PHP version lacks it, `magebox start` installs it. Without a terminal to ask for the sudo password, it prints the command to run instead.
+
+All `magebox db` commands work with PostgreSQL: `shell` opens `psql`, `import` and `export` use `psql` and `pg_dump`, and snapshots work as they do for MySQL. phpMyAdmin does not support PostgreSQL; connect with any PostgreSQL client, such as TablePlus or DBeaver, to the host and port above.
+
+Only one database engine can be set per project, and PostgreSQL is only available for `type: laravel`.
 
 ### Redis Connection
 
 ```env
 REDIS_HOST=127.0.0.1
-REDIS_PORT=6380
+REDIS_PORT=6379
 REDIS_PASSWORD=null
 ```
 

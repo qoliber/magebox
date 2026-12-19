@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 
 	"qoliber/magebox/internal/cli"
 	"qoliber/magebox/internal/config"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/docker"
 	libconfig "qoliber/magebox/internal/lib/config"
 	"qoliber/magebox/internal/nginx"
@@ -762,29 +764,7 @@ commands:
 	cli.PrintSuccess("Project created successfully!")
 	fmt.Println()
 
-	// Determine database port based on service and version
-	var dbPort string
-	if dbService == "mysql" {
-		switch dbVersion {
-		case "8.4":
-			dbPort = "33084"
-		default:
-			dbPort = "33080"
-		}
-	} else {
-		switch dbVersion {
-		case "10.4":
-			dbPort = "33104"
-		case "10.5":
-			dbPort = "33105"
-		case "11.0":
-			dbPort = "33110"
-		case "11.4":
-			dbPort = "33114"
-		default:
-			dbPort = "33106"
-		}
-	}
+	dbPort := databaseHostPort(dbService, dbVersion)
 
 	fmt.Println("Next steps:")
 	fmt.Println()
@@ -1124,7 +1104,7 @@ commands:
 	// Wait for OpenSearch to be ready
 	fmt.Println()
 	cli.PrintInfo("Waiting for OpenSearch to be ready...")
-	dbPort := "33080" // MySQL 8.0 default port
+	dbPort := databaseHostPort("mysql", dbVersion)
 	opensearchPort := docker.GetOpenSearchPort()
 	opensearchURL := fmt.Sprintf("http://127.0.0.1:%d", opensearchPort)
 	for i := 0; i < OpenSearchReadinessMaxRetries; i++ {
@@ -1442,4 +1422,14 @@ func titleCase(s string) string {
 		return ""
 	}
 	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+// databaseHostPort returns the host port of a database engine at version as a
+// string, for setup:install. An invalid version gets the engine's default.
+func databaseHostPort(engine, version string) string {
+	inst, err := database.New(engine, version)
+	if err != nil {
+		inst, _ = database.New(engine, "")
+	}
+	return strconv.Itoa(inst.HostPort())
 }

@@ -1,9 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +15,7 @@ import (
 
 	"qoliber/magebox/internal/cli"
 	"qoliber/magebox/internal/config"
-	"qoliber/magebox/internal/docker"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/progress"
 )
 
@@ -44,7 +44,7 @@ var dbExportCmd = &cobra.Command{
 var dbShellCmd = &cobra.Command{
 	Use:   "shell",
 	Short: "Open database shell",
-	Long:  "Opens a MySQL shell connected to the project database",
+	Long:  "Opens the database client (mysql, mariadb or psql) connected to the project database",
 	RunE:  runDbShell,
 }
 
@@ -72,7 +72,7 @@ var dbResetCmd = &cobra.Command{
 var dbTopCmd = &cobra.Command{
 	Use:   "top",
 	Short: "Monitor database processes",
-	Long:  "Shows real-time MySQL/MariaDB process list (like mytop/mysqladmin processlist)",
+	Long:  "Shows the database server's sessions in real time: innotop or the process list for MySQL and MariaDB, pg_stat_activity for PostgreSQL",
 	RunE:  runDbTop,
 }
 
@@ -132,118 +132,64 @@ func init() {
 	rootCmd.AddCommand(dbCmd)
 }
 
-// dbInfo holds database connection information
-type dbInfo struct {
-	ContainerName string // e.g., "magebox-mysql-8.0"
-	Version       string // e.g., "8.0"
-	Type          string // "mysql" or "mariadb"
-	Port          int    // e.g., 33080
-}
-
-// isMariaDB11Plus returns true when this is a MariaDB 11.0 or newer container,
-// which removed the mysql/mysqldump/mysqladmin symlinks.
-func (d *dbInfo) isMariaDB11Plus() bool {
-	return docker.DBClientBin(d.Type, d.Version) == "mariadb"
-}
-
-// clientBin returns the SQL client binary name for this container.
-func (d *dbInfo) clientBin() string {
-	return docker.DBClientBin(d.Type, d.Version)
-}
-
-// dumpBin returns the dump binary name for this container.
-func (d *dbInfo) dumpBin() string {
-	return docker.DBDumpBin(d.Type, d.Version)
-}
-
-// adminBin returns the admin binary name for this container.
-func (d *dbInfo) adminBin() string {
-	if d.isMariaDB11Plus() {
-		return "mariadb-admin"
+// projectDatabase returns the project's database instance.
+func projectDatabase(cfg *config.Config) (*database.Instance, error) {
+	db, err := cfg.Services.Database()
+	if err != nil {
+		return nil, err
 	}
-	return "mysqladmin"
+	if db == nil {
+		return nil, fmt.Errorf("no database service configured in %s", config.ConfigFileName)
+	}
+	return db, nil
 }
 
-// getDbInfo extracts database connection info from project config
-func getDbInfo(cfg *config.Config) (*dbInfo, error) {
-	if cfg.Services.MySQL != nil && cfg.Services.MySQL.Enabled {
-		version := cfg.Services.MySQL.Version
-		port := getDbPort("mysql", version)
-		return &dbInfo{
-			ContainerName: fmt.Sprintf("magebox-mysql-%s", version),
-			Version:       version,
-			Type:          "mysql",
-			Port:          port,
-		}, nil
+// loadProjectDatabase loads the project in the current directory and its
+// database. It prints why when either is missing and returns ok false.
+func loadProjectDatabase() (*config.Config, *database.Instance, bool, error) {
+	cwd, err := getCwd()
+	if err != nil {
+		return nil, nil, false, err
 	}
-	if cfg.Services.MariaDB != nil && cfg.Services.MariaDB.Enabled {
-		version := cfg.Services.MariaDB.Version
-		port := getDbPort("mariadb", version)
-		return &dbInfo{
-			ContainerName: fmt.Sprintf("magebox-mariadb-%s", version),
-			Version:       version,
-			Type:          "mariadb",
-			Port:          port,
-		}, nil
+	cfg, ok := loadProjectConfig(cwd)
+	if !ok {
+		return nil, nil, false, nil
 	}
-	return nil, fmt.Errorf("no database service configured in %s", config.ConfigFileName)
+	db, err := projectDatabase(cfg)
+	if err != nil {
+		cli.PrintError("%v", err)
+		return nil, nil, false, nil
+	}
+	return cfg, db, true, nil
 }
 
-// getDbPort returns the host port for a database version
-func getDbPort(dbType, version string) int {
-	if dbType == "mysql" {
-		ports := map[string]int{
-			"5.7": 33057,
-			"8.0": 33080,
-			"8.4": 33084,
+// runWithErrorTail runs cmd and, when it fails, adds the last line the client
+// wrote to stderr to the error. The rest of stderr, such as warnings about the
+// password on the command line, is not shown.
+func runWithErrorTail(cmd *exec.Cmd) error {
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if tail := database.ErrorSummary(stderr.String()); tail != "" {
+			return fmt.Errorf("%w: %s", err, tail)
 		}
-		if port, ok := ports[version]; ok {
-			return port
-		}
-		return 33080
+		return err
 	}
-	// MariaDB
-	ports := map[string]int{
-		"10.4":  33104,
-		"10.5":  33105,
-		"10.6":  33106,
-		"10.11": 33111,
-		"11.0":  33110,
-		"11.4":  33114,
-	}
-	if port, ok := ports[version]; ok {
-		return port
-	}
-	return 33106
+	return nil
 }
 
 func runDbImport(cmd *cobra.Command, args []string) error {
-	cwd, err := getCwd()
-	if err != nil {
-		return err
-	}
-
-	cfg, ok := loadProjectConfig(cwd)
+	cfg, db, ok, err := loadProjectDatabase()
 	if !ok {
-		return nil
-	}
-
-	db, err := getDbInfo(cfg)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
+		return err
 	}
 
 	sqlFile := args[0]
 	dbName := cfg.DatabaseName()
-	fmt.Printf("Importing %s into database '%s' (%s)\n", filepath.Base(sqlFile), dbName, db.ContainerName)
+	fmt.Printf("Importing %s into database '%s' (%s)\n", filepath.Base(sqlFile), dbName, db.ContainerName())
 
 	// Create database if it doesn't exist
-	createCmd := exec.Command("docker", "exec", db.ContainerName,
-		db.clientBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, "-e",
-		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", dbName))
-	createCmd.Stderr = os.Stderr
-	if err := createCmd.Run(); err != nil {
+	if _, err := db.CreateDatabase(dbName); err != nil {
 		return fmt.Errorf("failed to create database: %w", err)
 	}
 
@@ -263,40 +209,23 @@ func runDbImport(cmd *cobra.Command, args []string) error {
 
 	// Create progress bar
 	bar := progress.NewBar("Importing:")
+	importCmd := db.ImportCmd(dbName)
 
-	// Use docker exec directly with container name
-	importCmd := exec.Command("docker", "exec", "-i", db.ContainerName,
-		db.clientBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, dbName)
-
-	// Handle gzip compressed files
+	// Progress follows the bytes read from the file, compressed or not
+	progressReader := progress.NewReader(file, fileSize, bar.Update)
+	importCmd.Stdin = progressReader
 	if strings.HasSuffix(sqlFile, ".gz") {
-		// For gzip, track compressed bytes read
-		progressReader := progress.NewReader(file, fileSize, bar.Update)
-
 		gzReader, err := gzip.NewReader(progressReader)
 		if err != nil {
 			return fmt.Errorf("failed to create gzip reader: %w", err)
 		}
 		defer gzReader.Close()
-
 		importCmd.Stdin = gzReader
-		importCmd.Stderr = io.Discard // Suppress mysql warnings
+	}
 
-		if err := importCmd.Run(); err != nil {
-			bar.Finish()
-			return fmt.Errorf("import failed: %w", err)
-		}
-	} else {
-		// For plain SQL, track bytes directly
-		progressReader := progress.NewReader(file, fileSize, bar.Update)
-
-		importCmd.Stdin = progressReader
-		importCmd.Stderr = io.Discard // Suppress mysql warnings
-
-		if err := importCmd.Run(); err != nil {
-			bar.Finish()
-			return fmt.Errorf("import failed: %w", err)
-		}
+	if err := runWithErrorTail(importCmd); err != nil {
+		bar.Finish()
+		return fmt.Errorf("import failed: %w", err)
 	}
 
 	bar.Finish()
@@ -305,20 +234,9 @@ func runDbImport(cmd *cobra.Command, args []string) error {
 }
 
 func runDbExport(cmd *cobra.Command, args []string) error {
-	cwd, err := getCwd()
-	if err != nil {
-		return err
-	}
-
-	cfg, ok := loadProjectConfig(cwd)
+	cfg, db, ok, err := loadProjectDatabase()
 	if !ok {
-		return nil
-	}
-
-	db, err := getDbInfo(cfg)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
+		return err
 	}
 
 	// Determine output file
@@ -330,12 +248,9 @@ func runDbExport(cmd *cobra.Command, args []string) error {
 		outputFile = fmt.Sprintf("%s.sql", cfg.Name)
 	}
 
-	fmt.Printf("Exporting database '%s' to %s (%s)...\n", dbName, outputFile, db.ContainerName)
+	fmt.Printf("Exporting database '%s' to %s (%s)...\n", dbName, outputFile, db.ContainerName())
 
-	// Use docker exec directly with container name
-	// --no-tablespaces: Skip TABLESPACE statements (avoids permission issues on import)
-	exportCmd := exec.Command("docker", "exec", db.ContainerName,
-		db.dumpBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, "--no-tablespaces", dbName)
+	exportCmd := db.DumpCmd(dbName, false)
 
 	file, err := os.Create(outputFile)
 	if err != nil {
@@ -355,28 +270,15 @@ func runDbExport(cmd *cobra.Command, args []string) error {
 }
 
 func runDbShell(cmd *cobra.Command, args []string) error {
-	cwd, err := getCwd()
-	if err != nil {
+	cfg, db, ok, err := loadProjectDatabase()
+	if !ok {
 		return err
 	}
 
-	cfg, ok := loadProjectConfig(cwd)
-	if !ok {
-		return nil
-	}
-
-	db, err := getDbInfo(cfg)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
-	}
-
 	dbName := cfg.DatabaseName()
-	fmt.Printf("Connecting to database '%s' (%s)...\n", dbName, db.ContainerName)
+	fmt.Printf("Connecting to database '%s' (%s)...\n", dbName, db.ContainerName())
 
-	// Use docker exec directly with container name
-	shellCmd := exec.Command("docker", "exec", "-it", db.ContainerName,
-		db.clientBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, dbName)
+	shellCmd := db.ShellCmd(dbName)
 	shellCmd.Stdin = os.Stdin
 	shellCmd.Stdout = os.Stdout
 	shellCmd.Stderr = os.Stderr
@@ -385,46 +287,26 @@ func runDbShell(cmd *cobra.Command, args []string) error {
 }
 
 func runDbCreate(cmd *cobra.Command, args []string) error {
-	cwd, err := getCwd()
-	if err != nil {
-		return err
-	}
-
-	cfg, ok := loadProjectConfig(cwd)
+	cfg, db, ok, err := loadProjectDatabase()
 	if !ok {
-		return nil
-	}
-
-	db, err := getDbInfo(cfg)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
+		return err
 	}
 
 	dbName := cfg.DatabaseName()
 	cli.PrintTitle("Creating Database")
 	fmt.Printf("Database: %s\n", cli.Highlight(dbName))
-	fmt.Printf("Container: %s\n", cli.Highlight(db.ContainerName))
+	fmt.Printf("Container: %s\n", cli.Highlight(db.ContainerName()))
 	fmt.Println()
 
 	// Check if database already exists
-	checkCmd := exec.Command("docker", "exec", db.ContainerName,
-		db.clientBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, "-e",
-		fmt.Sprintf("SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '%s'", dbName))
-	output, err := checkCmd.Output()
-	if err == nil && strings.Contains(string(output), dbName) {
+	if exists, err := db.DatabaseExists(dbName); err == nil && exists {
 		cli.PrintInfo("Database '%s' already exists", dbName)
 		return nil
 	}
 
 	// Create database
 	fmt.Print("Creating database... ")
-	createCmd := exec.Command("docker", "exec", db.ContainerName,
-		db.clientBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, "-e",
-		fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", dbName))
-	createCmd.Stderr = os.Stderr
-
-	if err := createCmd.Run(); err != nil {
+	if _, err := db.CreateDatabase(dbName); err != nil {
 		fmt.Println(cli.Error("failed"))
 		return fmt.Errorf("failed to create database: %w", err)
 	}
@@ -436,26 +318,15 @@ func runDbCreate(cmd *cobra.Command, args []string) error {
 }
 
 func runDbDrop(cmd *cobra.Command, args []string) error {
-	cwd, err := getCwd()
-	if err != nil {
-		return err
-	}
-
-	cfg, ok := loadProjectConfig(cwd)
+	cfg, db, ok, err := loadProjectDatabase()
 	if !ok {
-		return nil
-	}
-
-	db, err := getDbInfo(cfg)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
+		return err
 	}
 
 	dbName := cfg.DatabaseName()
 	cli.PrintTitle("Drop Database")
 	fmt.Printf("Database: %s\n", cli.Highlight(dbName))
-	fmt.Printf("Container: %s\n", cli.Highlight(db.ContainerName))
+	fmt.Printf("Container: %s\n", cli.Highlight(db.ContainerName()))
 	fmt.Println()
 
 	cli.PrintWarning("This will permanently delete the database '%s'!", dbName)
@@ -470,12 +341,7 @@ func runDbDrop(cmd *cobra.Command, args []string) error {
 
 	fmt.Println()
 	fmt.Print("Dropping database... ")
-	dropCmd := exec.Command("docker", "exec", db.ContainerName,
-		db.clientBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, "-e",
-		fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", dbName))
-	dropCmd.Stderr = os.Stderr
-
-	if err := dropCmd.Run(); err != nil {
+	if err := db.DropDatabase(dbName); err != nil {
 		fmt.Println(cli.Error("failed"))
 		return fmt.Errorf("failed to drop database: %w", err)
 	}
@@ -487,26 +353,15 @@ func runDbDrop(cmd *cobra.Command, args []string) error {
 }
 
 func runDbReset(cmd *cobra.Command, args []string) error {
-	cwd, err := getCwd()
-	if err != nil {
-		return err
-	}
-
-	cfg, ok := loadProjectConfig(cwd)
+	cfg, db, ok, err := loadProjectDatabase()
 	if !ok {
-		return nil
-	}
-
-	db, err := getDbInfo(cfg)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
+		return err
 	}
 
 	dbName := cfg.DatabaseName()
 	cli.PrintTitle("Reset Database")
 	fmt.Printf("Database: %s\n", cli.Highlight(dbName))
-	fmt.Printf("Container: %s\n", cli.Highlight(db.ContainerName))
+	fmt.Printf("Container: %s\n", cli.Highlight(db.ContainerName()))
 	fmt.Println()
 
 	cli.PrintWarning("This will permanently delete ALL DATA in database '%s'!", dbName)
@@ -523,12 +378,7 @@ func runDbReset(cmd *cobra.Command, args []string) error {
 
 	// Drop database
 	fmt.Print("Dropping database... ")
-	dropCmd := exec.Command("docker", "exec", db.ContainerName,
-		db.clientBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, "-e",
-		fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", dbName))
-	dropCmd.Stderr = os.Stderr
-
-	if err := dropCmd.Run(); err != nil {
+	if err := db.DropDatabase(dbName); err != nil {
 		fmt.Println(cli.Error("failed"))
 		return fmt.Errorf("failed to drop database: %w", err)
 	}
@@ -536,12 +386,7 @@ func runDbReset(cmd *cobra.Command, args []string) error {
 
 	// Create database
 	fmt.Print("Creating database... ")
-	createCmd := exec.Command("docker", "exec", db.ContainerName,
-		db.clientBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, "-e",
-		fmt.Sprintf("CREATE DATABASE `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", dbName))
-	createCmd.Stderr = os.Stderr
-
-	if err := createCmd.Run(); err != nil {
+	if _, err := db.CreateDatabase(dbName); err != nil {
 		fmt.Println(cli.Error("failed"))
 		return fmt.Errorf("failed to create database: %w", err)
 	}
@@ -553,47 +398,36 @@ func runDbReset(cmd *cobra.Command, args []string) error {
 }
 
 func runDbTop(cmd *cobra.Command, args []string) error {
-	cwd, err := getCwd()
-	if err != nil {
+	_, db, ok, err := loadProjectDatabase()
+	if !ok {
 		return err
 	}
 
-	cfg, ok := loadProjectConfig(cwd)
-	if !ok {
-		return nil
+	// innotop on the host gives the best view of a MySQL-family server
+	if db.Engine.Family() == database.MySQLFamily {
+		if innotopPath, err := exec.LookPath("innotop"); err == nil {
+			fmt.Printf("Monitoring %s via innotop (Ctrl+C to stop)\n\n", cli.Highlight(db.ContainerName()))
+			innotopCmd := exec.Command(innotopPath,
+				"--host", "127.0.0.1",
+				"--port", fmt.Sprintf("%d", db.HostPort()),
+				"--user", database.User,
+				"--password", database.Password,
+			)
+			innotopCmd.Stdin = os.Stdin
+			innotopCmd.Stdout = os.Stdout
+			innotopCmd.Stderr = os.Stderr
+			return innotopCmd.Run()
+		}
+
+		cli.PrintWarning("innotop not found, falling back to the process list")
+		cli.PrintInfo("Install innotop for a better experience:")
+		fmt.Println("  brew install innotop")
+		fmt.Println()
 	}
 
-	db, err := getDbInfo(cfg)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
-	}
+	fmt.Printf("Monitoring %s (Ctrl+C to stop)\n\n", cli.Highlight(db.ContainerName()))
 
-	// Try innotop on the host first (best TUI experience)
-	if innotopPath, err := exec.LookPath("innotop"); err == nil {
-		fmt.Printf("Monitoring %s via innotop (Ctrl+C to stop)\n\n", cli.Highlight(db.ContainerName))
-		innotopCmd := exec.Command(innotopPath,
-			"--host", "127.0.0.1",
-			"--port", fmt.Sprintf("%d", db.Port),
-			"--user", "root",
-			"--password", docker.DefaultDBRootPassword,
-		)
-		innotopCmd.Stdin = os.Stdin
-		innotopCmd.Stdout = os.Stdout
-		innotopCmd.Stderr = os.Stderr
-		return innotopCmd.Run()
-	}
-
-	// Fallback to mysqladmin processlist inside the container
-	cli.PrintWarning("innotop not found, falling back to mysqladmin processlist")
-	cli.PrintInfo("Install innotop for a better experience:")
-	fmt.Println("  brew install innotop")
-	fmt.Println()
-	fmt.Printf("Monitoring %s (Ctrl+C to stop)\n\n", cli.Highlight(db.ContainerName))
-
-	topCmd := exec.Command("docker", "exec", "-it", db.ContainerName,
-		db.adminBin(), "-uroot", "-p"+docker.DefaultDBRootPassword,
-		"processlist", "--sleep=2", "--verbose")
+	topCmd := db.TopCmd()
 	topCmd.Stdin = os.Stdin
 	topCmd.Stdout = os.Stdout
 	topCmd.Stderr = os.Stderr
@@ -613,20 +447,9 @@ func getSnapshotPath(projectName, snapshotName string) string {
 }
 
 func runDbSnapshotCreate(cmd *cobra.Command, args []string) error {
-	cwd, err := getCwd()
-	if err != nil {
-		return err
-	}
-
-	cfg, ok := loadProjectConfig(cwd)
+	cfg, db, ok, err := loadProjectDatabase()
 	if !ok {
-		return nil
-	}
-
-	db, err := getDbInfo(cfg)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
+		return err
 	}
 
 	// Determine snapshot name
@@ -657,15 +480,13 @@ func runDbSnapshotCreate(cmd *cobra.Command, args []string) error {
 	cli.PrintTitle("Creating Snapshot")
 	fmt.Printf("Database:  %s\n", cli.Highlight(dbName))
 	fmt.Printf("Snapshot:  %s\n", cli.Highlight(snapshotName))
-	fmt.Printf("Container: %s\n", cli.Highlight(db.ContainerName))
+	fmt.Printf("Container: %s\n", cli.Highlight(db.ContainerName()))
 	fmt.Println()
 
 	fmt.Print("Dumping database... ")
 
 	// Create gzipped dump
-	dumpCmd := exec.Command("docker", "exec", db.ContainerName,
-		db.dumpBin(), "-uroot", "-p"+docker.DefaultDBRootPassword,
-		"--no-tablespaces", "--single-transaction", dbName)
+	dumpCmd := db.DumpCmd(dbName, true)
 
 	// Create output file with gzip compression
 	outFile, err := os.Create(snapshotPath)
@@ -702,20 +523,9 @@ func runDbSnapshotCreate(cmd *cobra.Command, args []string) error {
 }
 
 func runDbSnapshotRestore(cmd *cobra.Command, args []string) error {
-	cwd, err := getCwd()
-	if err != nil {
-		return err
-	}
-
-	cfg, ok := loadProjectConfig(cwd)
+	cfg, db, ok, err := loadProjectDatabase()
 	if !ok {
-		return nil
-	}
-
-	db, err := getDbInfo(cfg)
-	if err != nil {
-		cli.PrintError("%v", err)
-		return nil
+		return err
 	}
 
 	snapshotName := args[0]
@@ -734,7 +544,7 @@ func runDbSnapshotRestore(cmd *cobra.Command, args []string) error {
 	fmt.Printf("Database:  %s\n", cli.Highlight(dbName))
 	fmt.Printf("Snapshot:  %s\n", cli.Highlight(snapshotName))
 	fmt.Printf("Size:      %s\n", formatFileSize(info.Size()))
-	fmt.Printf("Container: %s\n", cli.Highlight(db.ContainerName))
+	fmt.Printf("Container: %s\n", cli.Highlight(db.ContainerName()))
 	fmt.Println()
 
 	cli.PrintWarning("This will replace ALL data in database '%s'!", dbName)
@@ -751,11 +561,7 @@ func runDbSnapshotRestore(cmd *cobra.Command, args []string) error {
 
 	// Drop and recreate database
 	fmt.Print("Resetting database... ")
-	resetCmd := exec.Command("docker", "exec", db.ContainerName,
-		db.clientBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, "-e",
-		fmt.Sprintf("DROP DATABASE IF EXISTS `%s`; CREATE DATABASE `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", dbName, dbName))
-	resetCmd.Stderr = os.Stderr
-	if err := resetCmd.Run(); err != nil {
+	if err := db.ResetDatabase(dbName); err != nil {
 		fmt.Println(cli.Error("failed"))
 		return fmt.Errorf("failed to reset database: %w", err)
 	}
@@ -780,12 +586,10 @@ func runDbSnapshotRestore(cmd *cobra.Command, args []string) error {
 	defer gzReader.Close()
 
 	// Import into database
-	importCmd := exec.Command("docker", "exec", "-i", db.ContainerName,
-		db.clientBin(), "-uroot", "-p"+docker.DefaultDBRootPassword, dbName)
+	importCmd := db.ImportCmd(dbName)
 	importCmd.Stdin = gzReader
-	importCmd.Stderr = os.Stderr
 
-	if err := importCmd.Run(); err != nil {
+	if err := runWithErrorTail(importCmd); err != nil {
 		fmt.Println(cli.Error("failed"))
 		return fmt.Errorf("restore failed: %w", err)
 	}

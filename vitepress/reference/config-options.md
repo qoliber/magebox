@@ -120,14 +120,28 @@ services:
 
 #### Database Options
 
-| Option | Values | Ports |
-|--------|--------|-------|
-| `mysql` | `"5.7"`, `"8.0"`, `"8.4"` | 33057, 33080, 33084 |
-| `mariadb` | `"10.4"`, `"10.6"`, `"11.4"` | 33104, 33106, 33114 |
+| Option | Tested versions | Default | Host port | Standard port |
+|--------|-----------------|---------|-----------|---------------|
+| `mysql` | `"8.4"`, `"8.0"`, `"5.7"` | `8.0` | 33000 + major×10 + minor: 33084, 33080, 33057 | 3306 |
+| `mariadb` | `"11.4"`, `"11.0"`, `"10.11"`, `"10.6"`, `"10.5"`, `"10.4"` | `10.6` | 33000 + major×10 + minor: 33114, 33110, 33111, 33106, 33105, 33104 | 3306 |
+| `postgres` | `"19"`, `"18"`, `"17"`, `"16"`, `"15"` | `18` | 54300 + major: 54319 … 54315 | 5432 |
 
-::: warning
-Use either `mysql` OR `mariadb`, not both.
-:::
+- **One engine per project.** Setting more than one of `mysql`, `mariadb` and `postgres` is an error.
+- **`postgres` needs `type: laravel`.** Magento and WordPress cannot run on PostgreSQL.
+- **Other versions work too**, as long as an official image exists for them (`mariadb: "11.8"`, `mysql: "9.1"`). They get their own port from the same formula. A version must look like one: `major.minor` for MySQL and MariaDB, `major` for PostgreSQL.
+- **`true` without a version** uses the default version, for example `mysql: true` is MySQL 8.0.
+- **Projects on the same engine and version share one container**, each with its own database, named after the project with hyphens replaced by underscores.
+- **The standard port** is also published for the engine's version in `default_services` (see [below](#default-services)): MySQL's default first, MariaDB's only when no MySQL container runs.
+- **Credentials** are `root` / `magebox` for every engine.
+
+The long form sets the memory for the server's main cache: the InnoDB buffer pool for MySQL and MariaDB, `shared_buffers` for PostgreSQL. Projects sharing a container get the largest value any of them asks for.
+
+```yaml
+services:
+  postgres:
+    version: "18"
+    memory: "1g"
+```
 
 #### Other Services
 
@@ -440,6 +454,27 @@ auto_start: true
 
 ---
 
+### default_services
+
+`object`
+
+The services `magebox init` writes into a new project, and the version of each database engine that also gets the engine's standard port.
+
+```yaml
+default_services:
+  mysql: "8.0"          # default: 8.0; also published on 3306
+  mariadb: "10.6"       # used by init when mysql is not set; 3306 only when no MySQL container runs
+  postgres: "18"        # used by init for type: laravel; also published on 5432
+  redis: true           # or valkey: true
+  opensearch: "2.19.4"
+  rabbitmq: false
+  mailpit: true
+```
+
+`init` writes one database engine: `postgres` for a Laravel project when it is set, otherwise `mysql`, otherwise `mariadb`.
+
+---
+
 ## Local Overrides (.magebox.local.yaml)
 
 Override any project setting locally without affecting the shared configuration.
@@ -465,6 +500,7 @@ Local settings are merged with project settings:
 - Scalar values (strings, numbers, booleans) are replaced
 - Objects are deeply merged
 - Arrays replace the original (not appended)
+- A database engine (`mysql`, `mariadb` or `postgres`) in the local file replaces the project's database. `mariadb: "11.4"` locally switches a MySQL project to MariaDB without also setting `mysql: false`.
 
 ### Example Merge
 

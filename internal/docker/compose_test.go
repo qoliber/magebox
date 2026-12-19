@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"qoliber/magebox/internal/config"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/platform"
 
 	"gopkg.in/yaml.v3"
@@ -234,58 +235,19 @@ func TestComposeGenerator_GenerateAllServices(t *testing.T) {
 	}
 }
 
-func TestComposeGenerator_getMySQLPort(t *testing.T) {
-	g, _ := setupTestComposeGenerator(t)
-
-	tests := []struct {
-		version  string
-		expected int
-	}{
-		{"5.7", 33057},
-		{"8.0", 33080},
-		{"8.4", 33084},
-		{"unknown", 33080}, // default
+func mustInstance(t *testing.T, engine, version string) database.Instance {
+	t.Helper()
+	inst, err := database.New(engine, version)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.version, func(t *testing.T) {
-			if got := g.getMySQLPort(tt.version); got != tt.expected {
-				t.Errorf("getMySQLPort(%v) = %v, want %v", tt.version, got, tt.expected)
-			}
-		})
-	}
-}
-
-func TestComposeGenerator_getMariaDBPort(t *testing.T) {
-	g, _ := setupTestComposeGenerator(t)
-
-	tests := []struct {
-		version  string
-		expected int
-	}{
-		{"10.4", 33104},
-		{"10.6", 33106},
-		{"11.4", 33114},
-		{"unknown", 33106}, // default
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.version, func(t *testing.T) {
-			if got := g.getMariaDBPort(tt.version); got != tt.expected {
-				t.Errorf("getMariaDBPort(%v) = %v, want %v", tt.version, got, tt.expected)
-			}
-		})
-	}
+	return inst
 }
 
 func TestComposeService_MySQL(t *testing.T) {
 	g, _ := setupTestComposeGenerator(t)
 
-	svcCfg := &config.ServiceConfig{
-		Enabled: true,
-		Version: "8.0",
-	}
-	svc := g.getMySQLService(svcCfg, false)
+	svc := g.getDatabaseService(mustInstance(t, "mysql", "8.0"), "", false)
 
 	if svc.Image != "mysql:8.0" {
 		t.Errorf("Image = %v, want mysql:8.0", svc.Image)
@@ -307,11 +269,7 @@ func TestComposeService_MySQL(t *testing.T) {
 func TestComposeService_MySQL_WithStandardPort(t *testing.T) {
 	g, _ := setupTestComposeGenerator(t)
 
-	svcCfg := &config.ServiceConfig{
-		Enabled: true,
-		Version: "8.0",
-	}
-	svc := g.getMySQLService(svcCfg, true)
+	svc := g.getDatabaseService(mustInstance(t, "mysql", "8.0"), "", true)
 
 	if len(svc.Ports) != 2 {
 		t.Fatalf("Ports = %v, want 2 port mappings (version-specific + standard)", svc.Ports)
@@ -327,12 +285,7 @@ func TestComposeService_MySQL_WithStandardPort(t *testing.T) {
 func TestComposeService_MySQL_WithMemory(t *testing.T) {
 	g, _ := setupTestComposeGenerator(t)
 
-	svcCfg := &config.ServiceConfig{
-		Enabled: true,
-		Version: "8.0",
-		Memory:  "1g",
-	}
-	svc := g.getMySQLService(svcCfg, false)
+	svc := g.getDatabaseService(mustInstance(t, "mysql", "8.0"), "1g", false)
 
 	if svc.Environment["MYSQL_INNODB_BUFFER_POOL_SIZE"] != "1g" {
 		t.Error("MYSQL_INNODB_BUFFER_POOL_SIZE should be 1g when memory is specified")
@@ -352,11 +305,7 @@ func TestComposeService_MySQL_WithCustomConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	svcCfg := &config.ServiceConfig{
-		Enabled: true,
-		Version: "8.0",
-	}
-	svc := g.getMySQLService(svcCfg, false)
+	svc := g.getDatabaseService(mustInstance(t, "mysql", "8.0"), "", false)
 
 	if len(svc.Volumes) != 2 {
 		t.Fatalf("Volumes = %v, want 2 entries (data + custom config)", svc.Volumes)
@@ -369,11 +318,7 @@ func TestComposeService_MySQL_WithCustomConfig(t *testing.T) {
 func TestComposeService_MySQL_WithoutCustomConfig(t *testing.T) {
 	g, _ := setupTestComposeGenerator(t)
 
-	svcCfg := &config.ServiceConfig{
-		Enabled: true,
-		Version: "8.0",
-	}
-	svc := g.getMySQLService(svcCfg, false)
+	svc := g.getDatabaseService(mustInstance(t, "mysql", "8.0"), "", false)
 
 	if len(svc.Volumes) != 1 {
 		t.Errorf("Volumes = %v, want only data volume when no custom config exists", svc.Volumes)
@@ -393,11 +338,7 @@ func TestComposeService_MariaDB_WithCustomConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	svcCfg := &config.ServiceConfig{
-		Enabled: true,
-		Version: "10.6",
-	}
-	svc := g.getMariaDBService(svcCfg, false)
+	svc := g.getDatabaseService(mustInstance(t, "mariadb", "10.6"), "", false)
 
 	if len(svc.Volumes) != 2 {
 		t.Fatalf("Volumes = %v, want 2 entries (data + custom config)", svc.Volumes)
@@ -864,10 +805,10 @@ func TestComposeGenerator_collectRequiredServices(t *testing.T) {
 
 	rs := g.collectRequiredServices(configs)
 
-	if rs.mysql["8.0"] == nil {
+	if _, ok := rs.databases["mysql80"]; !ok {
 		t.Error("Should require MySQL 8.0")
 	}
-	if rs.mariadb["10.6"] == nil {
+	if _, ok := rs.databases["mariadb106"]; !ok {
 		t.Error("Should require MariaDB 10.6")
 	}
 	if !rs.redis {
@@ -1329,53 +1270,6 @@ func TestGenerateGlobalServices_SharedSearchContainer(t *testing.T) {
 	}
 }
 
-func TestDBClientBin(t *testing.T) {
-	tests := []struct {
-		dbType  string
-		version string
-		want    string
-	}{
-		{"mysql", "8.0", "mysql"},
-		{"mysql", "8.4", "mysql"},
-		{"mysql", "5.7", "mysql"},
-		{"mariadb", "10.4", "mysql"},
-		{"mariadb", "10.6", "mysql"},
-		{"mariadb", "10.11", "mysql"},
-		{"mariadb", "11.0", "mariadb"},
-		{"mariadb", "11.4", "mariadb"},
-		{"mariadb", "12.0", "mariadb"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.dbType+"-"+tt.version, func(t *testing.T) {
-			got := DBClientBin(tt.dbType, tt.version)
-			if got != tt.want {
-				t.Errorf("DBClientBin(%q, %q) = %q, want %q", tt.dbType, tt.version, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestDBDumpBin(t *testing.T) {
-	tests := []struct {
-		dbType  string
-		version string
-		want    string
-	}{
-		{"mysql", "8.0", "mysqldump"},
-		{"mariadb", "10.6", "mysqldump"},
-		{"mariadb", "11.0", "mariadb-dump"},
-		{"mariadb", "11.4", "mariadb-dump"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.dbType+"-"+tt.version, func(t *testing.T) {
-			got := DBDumpBin(tt.dbType, tt.version)
-			if got != tt.want {
-				t.Errorf("DBDumpBin(%q, %q) = %q, want %q", tt.dbType, tt.version, got, tt.want)
-			}
-		})
-	}
-}
-
 // One phpMyAdmin serves every project, so it must know every database
 // container. With only PMA_HOST set it shows the default server, and a project
 // on another MySQL or MariaDB version opens the wrong database.
@@ -1399,15 +1293,10 @@ func TestComposeService_PhpMyAdminListsEveryDatabase(t *testing.T) {
 // order must be stable between runs. The default goes first so server 1 stays
 // the database phpMyAdmin showed before.
 func TestRequiredServicesDBHosts(t *testing.T) {
-	rs := &requiredServices{
-		mysql: map[string]*config.ServiceConfig{
-			"8.4": {Enabled: true},
-			"8.0": {Enabled: true},
-		},
-		mariadb: map[string]*config.ServiceConfig{
-			"12.3":  {Enabled: true},
-			"10.11": {Enabled: true},
-		},
+	rs := &requiredServices{databases: map[string]databaseRequirement{}}
+	for _, iv := range [][2]string{{"mysql", "8.4"}, {"mysql", "8.0"}, {"mariadb", "12.3"}, {"mariadb", "10.11"}, {"postgres", "18"}} {
+		inst := mustInstance(t, iv[0], iv[1])
+		rs.databases[inst.ServiceName()] = databaseRequirement{instance: inst}
 	}
 
 	tests := []struct {
@@ -1434,10 +1323,192 @@ func TestRequiredServicesDBHosts(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := rs.dbHosts(tt.defaultMySQL, tt.defaultMariaDB)
+			got := rs.dbHosts(map[string]string{"mysql": tt.defaultMySQL, "mariadb": tt.defaultMariaDB})
 			if strings.Join(got, ",") != strings.Join(tt.want, ",") {
 				t.Errorf("dbHosts() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func generateCompose(t *testing.T, g *ComposeGenerator, globalYAML string, configs []*config.Config) ComposeConfig {
+	t.Helper()
+	if globalYAML != "" {
+		dir := filepath.Join(g.platform.HomeDir, ".magebox")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(globalYAML), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := g.GenerateGlobalServices(configs); err != nil {
+		t.Fatalf("GenerateGlobalServices: %v", err)
+	}
+	content, err := os.ReadFile(g.ComposeFilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compose ComposeConfig
+	if err := yaml.Unmarshal(content, &compose); err != nil {
+		t.Fatal(err)
+	}
+	return compose
+}
+
+func dbProject(name, engine, version, memory string) *config.Config {
+	cfg := &config.Config{Name: name, Type: config.ProjectTypeLaravel}
+	s := &config.ServiceConfig{Enabled: true, Version: version, Memory: memory}
+	switch engine {
+	case "mysql":
+		cfg.Services.MySQL = s
+	case "mariadb":
+		cfg.Services.MariaDB = s
+	case "postgres":
+		cfg.Services.Postgres = s
+	}
+	return cfg
+}
+
+// The standard port goes to an engine's default version, MySQL's before
+// MariaDB's, and MariaDB's only when no MySQL container runs at all. This is
+// the rule MageBox has always had; PostgreSQL has its own standard port.
+func TestComposeGenerator_StandardDatabasePorts(t *testing.T) {
+	tests := []struct {
+		name     string
+		global   string
+		projects []*config.Config
+		want     map[string][]string // service -> ports
+	}{
+		{
+			name:     "mysql default gets 3306",
+			projects: []*config.Config{dbProject("a", "mysql", "8.0", ""), dbProject("b", "mysql", "8.4", "")},
+			want:     map[string][]string{"mysql80": {"33080:3306", "3306:3306"}, "mysql84": {"33084:3306"}},
+		},
+		{
+			name:     "mariadb default waits while any mysql runs",
+			global:   "default_services:\n  mysql: \"8.0\"\n  mariadb: \"10.6\"\n",
+			projects: []*config.Config{dbProject("a", "mysql", "8.4", ""), dbProject("b", "mariadb", "10.6", "")},
+			want:     map[string][]string{"mysql84": {"33084:3306"}, "mariadb106": {"33106:3306"}},
+		},
+		{
+			name:     "mariadb default gets 3306 without mysql",
+			global:   "default_services:\n  mariadb: \"10.6\"\n",
+			projects: []*config.Config{dbProject("b", "mariadb", "10.6", "")},
+			want:     map[string][]string{"mariadb106": {"33106:3306", "3306:3306"}},
+		},
+		{
+			name:     "postgres default gets 5432 next to mysql's 3306",
+			global:   "default_services:\n  mysql: \"8.0\"\n  postgres: \"18\"\n",
+			projects: []*config.Config{dbProject("a", "mysql", "8.0", ""), dbProject("p", "postgres", "18", ""), dbProject("q", "postgres", "17", "")},
+			want: map[string][]string{
+				"mysql80":    {"33080:3306", "3306:3306"},
+				"postgres18": {"54318:5432", "5432:5432"},
+				"postgres17": {"54317:5432"},
+			},
+		},
+		{
+			name:     "postgres without a default gets no standard port",
+			projects: []*config.Config{dbProject("p", "postgres", "18", "")},
+			want:     map[string][]string{"postgres18": {"54318:5432"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g, _ := setupTestComposeGenerator(t)
+			compose := generateCompose(t, g, tt.global, tt.projects)
+			for service, wantPorts := range tt.want {
+				svc, ok := compose.Services[service]
+				if !ok {
+					t.Fatalf("no %s service", service)
+				}
+				if strings.Join(svc.Ports, ",") != strings.Join(wantPorts, ",") {
+					t.Errorf("%s ports = %v, want %v", service, svc.Ports, wantPorts)
+				}
+			}
+		})
+	}
+}
+
+func TestComposeGenerator_PostgresService(t *testing.T) {
+	g, _ := setupTestComposeGenerator(t)
+	compose := generateCompose(t, g, "", []*config.Config{
+		dbProject("a", "postgres", "18", "512m"),
+		dbProject("b", "postgres", "18", "1g"),
+		dbProject("c", "postgres", "17", ""),
+	})
+
+	pg18 := compose.Services["postgres18"]
+	if pg18.ContainerName != "magebox-postgres-18" || pg18.Image != "postgres:18" {
+		t.Errorf("postgres18 = %s from %s", pg18.ContainerName, pg18.Image)
+	}
+	if got := strings.Join(pg18.Volumes, ","); got != "postgres18_data:/var/lib/postgresql" {
+		t.Errorf("postgres18 volumes = %s", got)
+	}
+	// Projects sharing a container get the largest memory any of them asks for
+	if pg18.Command != "postgres -c shared_buffers=1GB" {
+		t.Errorf("postgres18 command = %q", pg18.Command)
+	}
+	if pg18.Environment["POSTGRES_USER"] != "root" || pg18.Environment["POSTGRES_PASSWORD"] != DefaultDBRootPassword {
+		t.Errorf("postgres18 env = %v", pg18.Environment)
+	}
+	if pg18.HealthCheck == nil || pg18.HealthCheck.Test[1] != "pg_isready" {
+		t.Errorf("postgres18 health check = %+v", pg18.HealthCheck)
+	}
+
+	pg17 := compose.Services["postgres17"]
+	if got := strings.Join(pg17.Volumes, ","); got != "postgres17_data:/var/lib/postgresql/data" {
+		t.Errorf("postgres17 volumes = %s", got)
+	}
+	if pg17.Command != "" {
+		t.Errorf("postgres17 command = %q, want none without memory", pg17.Command)
+	}
+	for _, v := range []string{"postgres18_data", "postgres17_data"} {
+		if _, ok := compose.Volumes[v]; !ok {
+			t.Errorf("volume %s missing", v)
+		}
+	}
+	if _, ok := compose.Services["phpmyadmin"]; ok {
+		t.Error("phpMyAdmin is not enabled and must not be added")
+	}
+}
+
+// A project whose database setting is invalid cannot pass validation; if one
+// reaches the generator anyway it must not take the other projects down.
+func TestComposeGenerator_SkipsInvalidDatabase(t *testing.T) {
+	g, _ := setupTestComposeGenerator(t)
+	broken := &config.Config{Name: "broken", Services: config.Services{
+		MySQL:   &config.ServiceConfig{Enabled: true, Version: "8.0"},
+		MariaDB: &config.ServiceConfig{Enabled: true, Version: "10.6"},
+	}}
+	compose := generateCompose(t, g, "", []*config.Config{broken, dbProject("ok", "mysql", "8.4", "")})
+	if _, ok := compose.Services["mysql84"]; !ok {
+		t.Error("the valid project's database is missing")
+	}
+	if _, ok := compose.Services["mariadb106"]; ok {
+		t.Error("the invalid project's databases must be skipped")
+	}
+}
+
+func TestComposeGenerator_GenerateDefaultServices_Postgres(t *testing.T) {
+	g, _ := setupTestComposeGenerator(t)
+	globalCfg := config.DefaultGlobalConfig()
+	globalCfg.DefaultServices.Postgres = "18"
+	if err := g.GenerateDefaultServices(globalCfg); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(g.ComposeFilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compose ComposeConfig
+	if err := yaml.Unmarshal(content, &compose); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(compose.Services["mysql80"].Ports, ","); got != "33080:3306,3306:3306" {
+		t.Errorf("mysql80 ports = %s", got)
+	}
+	if got := strings.Join(compose.Services["postgres18"].Ports, ","); got != "54318:5432,5432:5432" {
+		t.Errorf("postgres18 ports = %s", got)
 	}
 }

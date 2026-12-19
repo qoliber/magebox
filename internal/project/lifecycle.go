@@ -3,11 +3,14 @@ package project
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"qoliber/magebox/internal/blackfire"
 	"qoliber/magebox/internal/config"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/dns"
 	"qoliber/magebox/internal/docker"
 	"qoliber/magebox/internal/nginx"
@@ -84,6 +87,14 @@ func (m *Manager) Start(projectPath string) (*StartResult, error) {
 			Version:  cfg.PHP,
 			Platform: m.platform,
 		}
+	}
+
+	// Install the PHP extension the project's database needs, before PHP-FPM
+	// is started or reloaded below so it loads
+	if msg, err := m.ensurePHPDatabaseExtension(cfg); err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("PHP extension: %v", err))
+	} else if msg != "" {
+		result.Warnings = append(result.Warnings, msg)
 	}
 
 	// Generate SSL certificates
@@ -310,12 +321,10 @@ func (m *Manager) Status(projectPath string) (*ProjectStatus, error) {
 	// Check Docker services (skip actual check in test mode)
 	if !testmode.SkipDocker() {
 		dockerController := docker.NewDockerController(m.composeGen.ComposeFilePath())
-		if cfg.Services.HasMySQL() {
-			// Service name in docker-compose removes dots from version (e.g., mysql80)
-			serviceName := fmt.Sprintf("mysql%s", strings.ReplaceAll(cfg.Services.MySQL.Version, ".", ""))
-			status.Services["mysql"] = ServiceStatus{
-				Name:      fmt.Sprintf("MySQL %s", cfg.Services.MySQL.Version),
-				IsRunning: dockerController.IsServiceRunning(serviceName),
+		if db, _ := cfg.Services.Database(); db != nil {
+			status.Services[db.Engine.Name()] = ServiceStatus{
+				Name:      db.Label(),
+				IsRunning: dockerController.IsServiceRunning(db.ServiceName()),
 			}
 		}
 		if cfg.Services.HasCacheService() {
@@ -341,9 +350,9 @@ func (m *Manager) Status(projectPath string) (*ProjectStatus, error) {
 		}
 	} else {
 		// In test mode, report Docker services as "test mode"
-		if cfg.Services.HasMySQL() {
-			status.Services["mysql"] = ServiceStatus{
-				Name:      fmt.Sprintf("MySQL %s (test mode)", cfg.Services.MySQL.Version),
+		if db, _ := cfg.Services.Database(); db != nil {
+			status.Services[db.Engine.Name()] = ServiceStatus{
+				Name:      db.Label() + " (test mode)",
 				IsRunning: false,
 			}
 		}
@@ -452,11 +461,8 @@ func (m *Manager) startDockerServices(cfg *config.Config) error {
 // belong to this project, matching the naming used in the global compose file.
 func projectComposeServiceNames(cfg *config.Config) []string {
 	var names []string
-	if cfg.Services.HasMySQL() {
-		names = append(names, fmt.Sprintf("mysql%s", strings.ReplaceAll(cfg.Services.MySQL.Version, ".", "")))
-	}
-	if cfg.Services.HasMariaDB() {
-		names = append(names, fmt.Sprintf("mariadb%s", strings.ReplaceAll(cfg.Services.MariaDB.Version, ".", "")))
+	if db, _ := cfg.Services.Database(); db != nil {
+		names = append(names, db.ServiceName())
 	}
 	if cfg.Services.HasCacheService() {
 		names = append(names, cfg.Services.GetCacheServiceName())
@@ -511,6 +517,54 @@ func (m *Manager) collectAllProjectConfigs(currentCfg *config.Config) []*config.
 	return configs
 }
 
+// databaseReadyTimeout bounds the wait for a database server on start. A first
+// start of MySQL initializes its data directory, which can take a minute.
+const databaseReadyTimeout = 2 * time.Minute
+
+// ensurePHPDatabaseExtension installs pdo_pgsql for the project's PHP version
+// when the project uses PostgreSQL and PHP lacks it. MySQL support is part of
+// every PHP that MageBox installs. Without a terminal or passwordless sudo it
+// returns the command to run instead.
+func (m *Manager) ensurePHPDatabaseExtension(cfg *config.Config) (string, error) {
+	db, err := cfg.Services.Database()
+	if err != nil || db == nil || db.Engine.Family() != database.PostgresFamily {
+		return "", nil
+	}
+	phpBin := m.platform.PHPBinary(cfg.PHP)
+	if php.HasExtension(phpBin, "pdo_pgsql") {
+		return "", nil
+	}
+
+	mgr := php.NewExtensionManager(m.platform)
+	installCmd := mgr.InstallCommand("pgsql", cfg.PHP)
+	if !canRunSudo() {
+		return fmt.Sprintf("PHP %s lacks pdo_pgsql, which PostgreSQL needs. Install it with: %s", cfg.PHP, installCmd), nil
+	}
+	if errs := mgr.Install([]string{"pgsql"}, cfg.PHP); len(errs) > 0 {
+		return "", fmt.Errorf("installing pdo_pgsql for PHP %s failed (%v), install it with: %s", cfg.PHP, errs[0], installCmd)
+	}
+	if !php.HasExtension(phpBin, "pdo_pgsql") {
+		return "", fmt.Errorf("PHP %s still lacks pdo_pgsql, install it with: %s", cfg.PHP, installCmd)
+	}
+	return fmt.Sprintf("Installed pdo_pgsql for PHP %s", cfg.PHP), nil
+}
+
+// canRunSudo reports whether packages can be installed now: as root, or
+// through sudo without a password or with a terminal to ask for one.
+func canRunSudo() bool {
+	if os.Geteuid() == 0 {
+		return true
+	}
+	if _, err := exec.LookPath("sudo"); err != nil {
+		return false
+	}
+	if exec.Command("sudo", "-n", "true").Run() == nil {
+		return true
+	}
+	info, err := os.Stdin.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
 // ensureDatabase creates the database if it doesn't exist
 func (m *Manager) ensureDatabase(cfg *config.Config) error {
 	// Skip in test mode
@@ -518,36 +572,22 @@ func (m *Manager) ensureDatabase(cfg *config.Config) error {
 		return nil
 	}
 
-	dbService := cfg.Services.GetDatabaseService()
-	if dbService == nil {
-		return nil
+	db, err := cfg.Services.Database()
+	if err != nil || db == nil {
+		return err
 	}
 
 	dockerController := docker.NewDockerController(m.composeGen.ComposeFilePath())
-
-	// Determine service name (version dots are removed in docker-compose service names)
-	var serviceName, dbType, dbVersion string
-	if cfg.Services.HasMySQL() {
-		dbType = "mysql"
-		dbVersion = cfg.Services.MySQL.Version
-		serviceName = fmt.Sprintf("mysql%s", strings.ReplaceAll(dbVersion, ".", ""))
-	} else if cfg.Services.HasMariaDB() {
-		dbType = "mariadb"
-		dbVersion = cfg.Services.MariaDB.Version
-		serviceName = fmt.Sprintf("mariadb%s", strings.ReplaceAll(dbVersion, ".", ""))
+	if !dockerController.IsServiceRunning(db.ServiceName()) {
+		return fmt.Errorf("database service %s is not running", db.ServiceName())
 	}
-
-	if serviceName == "" {
-		return nil
-	}
-
-	// Wait for service to be healthy (simplified - in production would use proper health check)
-	if !dockerController.IsServiceRunning(serviceName) {
-		return fmt.Errorf("database service %s is not running", serviceName)
+	if err := db.WaitReady(databaseReadyTimeout); err != nil {
+		return err
 	}
 
 	// Create database (use sanitized name - hyphens replaced with underscores)
-	return dockerController.CreateDatabase(serviceName, cfg.DatabaseName(), docker.DBClientBin(dbType, dbVersion))
+	_, err = db.CreateDatabase(cfg.DatabaseName())
+	return err
 }
 
 // getStartedServices returns a list of started service names
@@ -557,11 +597,8 @@ func (m *Manager) getStartedServices(cfg *config.Config) []string {
 		"Nginx",
 	}
 
-	if cfg.Services.HasMySQL() {
-		services = append(services, fmt.Sprintf("MySQL %s", cfg.Services.MySQL.Version))
-	}
-	if cfg.Services.HasMariaDB() {
-		services = append(services, fmt.Sprintf("MariaDB %s", cfg.Services.MariaDB.Version))
+	if db, _ := cfg.Services.Database(); db != nil {
+		services = append(services, db.Label())
 	}
 	if cfg.Services.HasRedis() {
 		services = append(services, "Redis")
@@ -640,10 +677,14 @@ func (m *Manager) Init(projectPath string, projectName string, projectType strin
 	// Build services block from global defaults
 	var services strings.Builder
 	services.WriteString("services:\n")
-	if defaults.MySQL != "" {
+	// One database engine: PostgreSQL for a Laravel project when it is the
+	// configured default, otherwise MySQL, otherwise MariaDB.
+	switch {
+	case projectType == config.ProjectTypeLaravel && defaults.Postgres != "":
+		services.WriteString(fmt.Sprintf("  postgres: \"%s\"\n", defaults.Postgres))
+	case defaults.MySQL != "":
 		services.WriteString(fmt.Sprintf("  mysql: \"%s\"\n", defaults.MySQL))
-	}
-	if defaults.MariaDB != "" {
+	case defaults.MariaDB != "":
 		services.WriteString(fmt.Sprintf("  mariadb: \"%s\"\n", defaults.MariaDB))
 	}
 	if defaults.Valkey {

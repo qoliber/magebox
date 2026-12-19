@@ -479,3 +479,73 @@ services:
 		t.Error("Services should always include Mailpit for local dev safety")
 	}
 }
+
+// init writes exactly one database engine: PostgreSQL for a Laravel project
+// when it is the configured default, otherwise MySQL, otherwise MariaDB.
+func TestManager_InitDatabaseEngine(t *testing.T) {
+	tests := []struct {
+		name        string
+		defaults    string
+		projectType string
+		want        string
+		unwanted    []string
+	}{
+		{"laravel takes the postgres default", "  mysql: \"8.0\"\n  postgres: \"18\"\n", config.ProjectTypeLaravel, `postgres: "18"`, []string{"mysql", "mariadb"}},
+		{"magento ignores the postgres default", "  mysql: \"8.0\"\n  postgres: \"18\"\n", config.ProjectTypeMagento, `mysql: "8.0"`, []string{"postgres", "mariadb"}},
+		{"mysql wins over mariadb", "  mysql: \"8.4\"\n  mariadb: \"10.6\"\n", config.ProjectTypeMagento, `mysql: "8.4"`, []string{"mariadb", "postgres"}},
+		{"mariadb when it is the only default", "  mariadb: \"11.4\"\n", config.ProjectTypeWordPress, `mariadb: "11.4"`, []string{"mysql", "postgres"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m, tmpDir := setupTestManager(t)
+			t.Setenv("HOME", tmpDir)
+			if err := os.MkdirAll(filepath.Join(tmpDir, ".magebox"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			global := "default_services:\n" + tt.defaults
+			if err := os.WriteFile(filepath.Join(tmpDir, ".magebox", "config.yaml"), []byte(global), 0644); err != nil {
+				t.Fatal(err)
+			}
+			projectPath := filepath.Join(tmpDir, "proj")
+			if err := os.MkdirAll(projectPath, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Init(projectPath, "proj", tt.projectType, "8.3"); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			content, err := os.ReadFile(filepath.Join(projectPath, config.ConfigFileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(content), tt.want) {
+				t.Errorf("config should contain %s, got:\n%s", tt.want, content)
+			}
+			for _, u := range tt.unwanted {
+				if strings.Contains(string(content), u+":") {
+					t.Errorf("config should not contain %s, got:\n%s", u, content)
+				}
+			}
+			// What init writes must load and validate
+			if _, err := config.LoadFromPath(projectPath); err != nil {
+				t.Errorf("written config does not load: %v", err)
+			}
+		})
+	}
+}
+
+func TestProjectComposeServiceNames_Database(t *testing.T) {
+	tests := []struct {
+		services config.Services
+		want     string
+	}{
+		{config.Services{MySQL: &config.ServiceConfig{Enabled: true, Version: "8.0"}}, "mysql80"},
+		{config.Services{MariaDB: &config.ServiceConfig{Enabled: true, Version: "10.11"}}, "mariadb1011"},
+		{config.Services{Postgres: &config.ServiceConfig{Enabled: true, Version: "18"}}, "postgres18"},
+	}
+	for _, tt := range tests {
+		names := projectComposeServiceNames(&config.Config{Services: tt.services})
+		if len(names) == 0 || names[0] != tt.want {
+			t.Errorf("projectComposeServiceNames() = %v, want %s first", names, tt.want)
+		}
+	}
+}

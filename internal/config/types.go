@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"qoliber/magebox/internal/database"
 )
 
 // Project types
@@ -231,6 +233,7 @@ type Domain struct {
 type Services struct {
 	MySQL         *ServiceConfig `yaml:"mysql,omitempty"`
 	MariaDB       *ServiceConfig `yaml:"mariadb,omitempty"`
+	Postgres      *ServiceConfig `yaml:"postgres,omitempty"`
 	Redis         *ServiceConfig `yaml:"redis,omitempty"`
 	Valkey        *ServiceConfig `yaml:"valkey,omitempty"`
 	OpenSearch    *ServiceConfig `yaml:"opensearch,omitempty"`
@@ -428,6 +431,17 @@ func (c *Config) Validate() error {
 	if c.PHP == "" {
 		return &ValidationError{Field: "php", Message: "php version is required"}
 	}
+	if _, err := c.Services.Database(); err != nil {
+		return &ValidationError{Field: "services", Message: strings.TrimPrefix(err.Error(), "services: ")}
+	}
+	// Magento and WordPress cannot run on PostgreSQL; the project would only
+	// fail later, during installation.
+	if c.Services.HasPostgres() && c.GetType() != ProjectTypeLaravel {
+		return &ValidationError{
+			Field:   "services",
+			Message: fmt.Sprintf("postgres is only supported for type: laravel, this project is type: %s", c.GetType()),
+		}
+	}
 	for i, d := range c.Domains {
 		if !validStoreTypes[d.StoreType] {
 			return &ValidationError{
@@ -531,13 +545,56 @@ func (s *Services) HasPhpMyAdmin() bool {
 	return s.PhpMyAdmin != nil && s.PhpMyAdmin.Enabled
 }
 
-// GetDatabaseService returns the configured database service (MySQL or MariaDB)
-func (s *Services) GetDatabaseService() *ServiceConfig {
-	if s.HasMySQL() {
-		return s.MySQL
+// HasPostgres reports whether the project uses PostgreSQL.
+func (s *Services) HasPostgres() bool {
+	return s.Postgres != nil && s.Postgres.Enabled
+}
+
+// databaseServices returns the services entry of every database engine, keyed
+// by engine name.
+func (s *Services) databaseServices() map[string]*ServiceConfig {
+	return map[string]*ServiceConfig{
+		"mysql":    s.MySQL,
+		"mariadb":  s.MariaDB,
+		"postgres": s.Postgres,
 	}
-	if s.HasMariaDB() {
-		return s.MariaDB
+}
+
+// DatabaseEngines returns the names of the database engines the project
+// enables, in database.Names order. A valid configuration has at most one.
+func (s *Services) DatabaseEngines() []string {
+	svcs := s.databaseServices()
+	var names []string
+	for _, name := range database.Names() {
+		if svc := svcs[name]; svc != nil && svc.Enabled {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// Database returns the project's database instance, or nil when the project
+// has no database. It fails for more than one engine or an invalid version.
+func (s *Services) Database() (*database.Instance, error) {
+	engines := s.DatabaseEngines()
+	switch len(engines) {
+	case 0:
+		return nil, nil
+	case 1:
+	default:
+		return nil, fmt.Errorf("services: only one database engine can be enabled, found %s", strings.Join(engines, " and "))
+	}
+	inst, err := database.New(engines[0], s.databaseServices()[engines[0]].Version)
+	if err != nil {
+		return nil, fmt.Errorf("services.%s: %w", engines[0], err)
+	}
+	return &inst, nil
+}
+
+// GetDatabaseService returns the configured database service
+func (s *Services) GetDatabaseService() *ServiceConfig {
+	if engines := s.DatabaseEngines(); len(engines) > 0 {
+		return s.databaseServices()[engines[0]]
 	}
 	return nil
 }

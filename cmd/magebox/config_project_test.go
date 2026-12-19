@@ -25,7 +25,7 @@ func TestProjectConfigJSON(t *testing.T) {
 			name:         "local overrides and includes",
 			main:         "include_config: [included.yaml]\nname: original\nphp: '8.2'\ndomains:\n  - host: original.test\nservices:\n  mysql: '8.0'\n  redis: true\n",
 			local:        "name: my-shop\nphp: '8.3'\ndomains:\n  - host: shop.test\n    mage_run_code: french\n    store_type: website\nservices:\n  mysql: false\n  mariadb: '11.4'\n  opensearch: '2.0'\n",
-			database:     &projectEndpoint{Service: "mariadb", Version: "11.4", Host: "127.0.0.1", Port: 33114},
+			database:     &projectEndpoint{Service: "mariadb", Version: "11.4", Host: "127.0.0.1", Port: 33114, User: "root", Password: "magebox"},
 			cache:        &projectEndpoint{Service: "redis", Host: "127.0.0.1", Port: 6379},
 			search:       &projectEndpoint{Service: "opensearch", Version: "2.0", Host: "127.0.0.1", Port: 9200},
 			projectName:  "my-shop",
