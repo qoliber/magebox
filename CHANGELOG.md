@@ -5,6 +5,32 @@ All notable changes to MageBox will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-20
+
+### Added
+
+- **PostgreSQL for Laravel Projects** - `services: postgres: "18"` runs PostgreSQL 15 to 19 (default 18) in Docker, like MySQL and MariaDB: one shared container per version (`magebox-postgres-18`), the data in a volume, user `root` with password `magebox`, and port 54300 plus the major version (54318 for PostgreSQL 18). `magebox start` starts it and creates the project database. All `magebox db` commands work through `psql` and `pg_dump`. `default_services.postgres` in the global config makes `magebox init --type laravel` choose PostgreSQL and publishes that version on 5432. phpMyAdmin does not support PostgreSQL, so `magebox phpmyadmin` prints the connection details instead. PostgreSQL is available only for `type: laravel`. Thanks to John O'Rourke for the proposal. ([#175](https://github.com/qoliber/magebox/pull/175), [#146](https://github.com/qoliber/magebox/issues/146))
+- **PHP Database Drivers Install Themselves** - `magebox start` installs `pdo_pgsql` for a PostgreSQL project's PHP version, and `pdo_sqlite` for a Laravel project whose `.env` sets `DB_CONNECTION=sqlite`, when the extension is missing. Without root, passwordless sudo or a terminal to ask for the password, it prints the install command instead. ([#175](https://github.com/qoliber/magebox/pull/175))
+
+### Changed
+
+- **Stricter Database Configuration** - Two database engines in one project, such as `mysql` and `mariadb`, are now rejected when the configuration loads. Previously MageBox silently used MySQL and ignored the other. A malformed version, such as `mysql: true`, is rejected too. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **Database Versions Outside the List Get Their Own Port** - Ports now follow one formula: 33000 + major × 10 + minor for MySQL and MariaDB. Every existing port is unchanged. A version MageBox does not list, such as MariaDB 11.8 or 12.x or MySQL 9.x, now gets its own port instead of colliding with another version's. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **Local Database Override Replaces the Engine** - A database engine set in `.magebox.local.yaml` now replaces the project's engine, so switching from MySQL to MariaDB locally no longer needs `mysql: false`. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox logs db`** - `magebox logs mysql` is now `magebox logs db` and shows the project's database, whatever its engine. `mysql` remains as an alias. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox config --json` Includes Database Credentials** - The database endpoint now has `user` and `password`. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **Database Collation** - The database `magebox start` creates on MySQL and MariaDB now uses `utf8mb4_unicode_ci`, the same as `magebox db create`. ([#175](https://github.com/qoliber/magebox/pull/175))
+
+### Fixed
+
+- **`magebox check` Database Check** - It used the wrong port for MariaDB and MySQL 5.7, looked for the project name (`my-store`) instead of the database name (`my_store`), and skipped MariaDB projects entirely. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox status` Shows MariaDB** - The database line was missing for MariaDB projects. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox expose` on MariaDB 11** - It ran `mysql`, which MariaDB 11 images no longer include. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **Database Creation on a Container's First Start** - `magebox start` could fail to create the database while a newly created database container was still initializing. It now waits until the server accepts connections. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox new --quick` Database Port** - Quick mode always wrote port 33080, whatever database version was chosen. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox init` Writes One Database Engine** - With `mariadb` in `default_services`, `init` wrote both `mysql` and `mariadb`. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **PHP Extension Installs** - `magebox php ext install` ran `sudo` even as root, where sudo may not exist. It hid the error when the package manager printed nothing, and failed with "Unable to locate package" on stale apt lists instead of refreshing them. ([#175](https://github.com/qoliber/magebox/pull/175))
+
 ## [2.3.1] - 2026-12-19
 
 ### Added
