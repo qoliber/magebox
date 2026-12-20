@@ -5,6 +5,20 @@ All notable changes to MageBox will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.1] - 2026-12-20
+
+### Added
+
+- **`/pr` Workflow and Pull Request Template** - `.claude/commands/pr.md` takes a contributor's AI assistant from branch to green CI the same way every time: scope check against the project's vision, self-healing check, tests against the real environment but never the developer's own MageBox, proof that a fix's test fails without the fix, lint, docs and a review of the diff. `.github/pull_request_template.md` gives every pull request the same structure. ([#176](https://github.com/qoliber/magebox/pull/176, [#112](https://github.com/qoliber/magebox/issues/112))
+
+### Fixed
+
+- **PHP-FPM Masters Repair Themselves** - Four failures left every site on a PHP version returning 502 when MageBox runs PHP-FPM itself (macOS, Fedora, Arch, and isolated projects everywhere). `magebox start` now checks that the project's socket accepts connections after starting or reloading PHP-FPM, restarts the master once when it does not, and otherwise reports the end of the PHP-FPM error log. ([#176](https://github.com/qoliber/magebox/pull/176))
+- **Stale PID File After a Reboot** - MageBox trusted the PID file. When its PID had been reused after a reboot, MageBox skipped starting PHP-FPM, sent the reload or stop signal to an unrelated process, and reported success. Masters are now recognized by their process title, and a master whose PID file was lost is found. ([#176](https://github.com/qoliber/magebox/pull/176))
+- **"Too Many Open Files" With Many Projects** - PHP-FPM masters inherited the terminal's soft limit of 1024 open files, which about 60 projects on one PHP version exceed, and the master died. They now start with the hard limit, up to 65536. ([#176](https://github.com/qoliber/magebox/pull/176))
+- **Isolated Projects Unreachable After the Shared Master Started** - Starting the shared PHP-FPM master removed the sockets of running isolated masters for the same PHP version. ([#176](https://github.com/qoliber/magebox/pull/176))
+- **PHP-FPM Restart Could Lose Its Socket** - A restart started the new master before the old one had exited; the old master then removed the new one's socket and PID file on exit. Stopping now waits for the master to exit. ([#176](https://github.com/qoliber/magebox/pull/176))
+
 ## [2.4.0] - 2026-12-20
 
 ### Added
