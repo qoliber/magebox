@@ -28,7 +28,7 @@ Without a subcommand, opens Magento system.log and exception.log in multitail.
 Service-specific logs:
   magebox logs php      # PHP-FPM error logs
   magebox logs nginx    # Nginx access/error logs
-  magebox logs mysql    # MySQL/MariaDB container logs
+  magebox logs db       # Database container logs (MySQL, MariaDB, PostgreSQL)
   magebox logs redis    # Redis container logs
   magebox logs varnish  # Varnish logs
 
@@ -59,9 +59,10 @@ With -f, tails all matching log files.`,
 }
 
 var logsMysqlCmd = &cobra.Command{
-	Use:   "mysql",
-	Short: "View MySQL/MariaDB logs",
-	Long: `Streams logs from the MySQL or MariaDB Docker container.
+	Use:     "db",
+	Aliases: []string{"mysql"},
+	Short:   "View database server logs",
+	Long: `Streams logs from the project's database container: MySQL, MariaDB or PostgreSQL.
 
 Uses docker compose logs to stream the container output.
 Press Ctrl+C to stop.`,
@@ -264,7 +265,7 @@ func runLogsMysql(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	db, err := getDbInfo(cfg)
+	db, err := projectDatabase(cfg)
 	if err != nil {
 		cli.PrintError("%v", err)
 		return nil
@@ -273,10 +274,7 @@ func runLogsMysql(cmd *cobra.Command, args []string) error {
 	composeGen := docker.NewComposeGenerator(p)
 	composeFile := composeGen.ComposeFilePath()
 
-	// Determine compose service name
-	serviceName := fmt.Sprintf("%s%s", db.Type, strings.ReplaceAll(db.Version, ".", ""))
-
-	return streamDockerLogs(composeFile, serviceName, db.Type)
+	return streamDockerLogs(composeFile, db.ServiceName(), db.Label())
 }
 
 func runLogsRedis(cmd *cobra.Command, args []string) error {

@@ -250,7 +250,7 @@ func (m *ExtensionManager) pieExtensionName(pkg string) string {
 
 // runSudo runs a command with sudo.
 func runSudo(args ...string) error {
-	cmd := exec.Command("sudo", args...)
+	cmd := privileged(args[0], args[1:]...)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("%s: %s", err, strings.TrimSpace(string(output)))
 	}
@@ -483,16 +483,24 @@ func (m *ExtensionManager) installViaPackageManager(pkg string) error {
 	var cmd *exec.Cmd
 	switch m.platform.LinuxDistro {
 	case platform.DistroFedora:
-		cmd = exec.Command("sudo", "dnf", "install", "-y", pkg)
+		cmd = privileged("dnf", "install", "-y", pkg)
 	case platform.DistroArch:
-		cmd = exec.Command("sudo", "pacman", "-S", "--noconfirm", pkg)
+		cmd = privileged("pacman", "-S", "--noconfirm", pkg)
 	default:
-		cmd = exec.Command("sudo", "apt", "install", "-y", pkg)
+		cmd = privileged("apt", "install", "-y", pkg)
 	}
 
 	output, err := cmd.CombinedOutput()
+	// apt knows no packages when its lists are missing or stale, as on a fresh
+	// image or after a repository was added: refresh them once and retry.
+	if err != nil && isAptDistro(m.platform.LinuxDistro) && strings.Contains(string(output), "Unable to locate package") {
+		if out, uerr := privileged("apt-get", "update").CombinedOutput(); uerr != nil {
+			return fmt.Errorf("package install failed: apt-get update: %s", commandFailure(uerr, out))
+		}
+		output, err = privileged("apt", "install", "-y", pkg).CombinedOutput()
+	}
 	if err != nil {
-		return fmt.Errorf("package install failed: %s", strings.TrimSpace(string(output)))
+		return fmt.Errorf("package install failed: %s", commandFailure(err, output))
 	}
 	return nil
 }
@@ -501,16 +509,16 @@ func (m *ExtensionManager) removeViaPackageManager(pkg string) error {
 	var cmd *exec.Cmd
 	switch m.platform.LinuxDistro {
 	case platform.DistroFedora:
-		cmd = exec.Command("sudo", "dnf", "remove", "-y", pkg)
+		cmd = privileged("dnf", "remove", "-y", pkg)
 	case platform.DistroArch:
-		cmd = exec.Command("sudo", "pacman", "-Rns", "--noconfirm", pkg)
+		cmd = privileged("pacman", "-Rns", "--noconfirm", pkg)
 	default:
-		cmd = exec.Command("sudo", "apt", "remove", "-y", pkg)
+		cmd = privileged("apt", "remove", "-y", pkg)
 	}
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("package removal failed: %s", strings.TrimSpace(string(output)))
+		return fmt.Errorf("package removal failed: %s", commandFailure(err, output))
 	}
 	return nil
 }
@@ -555,4 +563,43 @@ func (m *ExtensionManager) peclBinary(phpVersion string) string {
 
 	// Linux: pecl is typically in PATH
 	return "pecl"
+}
+
+// HasExtension reports whether the PHP binary loads ext, as php -m lists it.
+func HasExtension(phpBin, ext string) bool {
+	out, err := exec.Command(phpBin, "-m").Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.EqualFold(strings.TrimSpace(line), ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// privileged returns a command that runs with root privileges: directly when
+// MageBox already runs as root, where sudo may not even be installed, and
+// through sudo otherwise.
+func privileged(name string, args ...string) *exec.Cmd {
+	if os.Geteuid() == 0 {
+		return exec.Command(name, args...)
+	}
+	return exec.Command("sudo", append([]string{name}, args...)...)
+}
+
+// commandFailure describes a failed command by its output, or by the error
+// when it printed nothing, as when the binary does not exist.
+func commandFailure(err error, output []byte) string {
+	if out := strings.TrimSpace(string(output)); out != "" {
+		return out
+	}
+	return err.Error()
+}
+
+// isAptDistro reports whether the distribution installs packages with apt:
+// everything except Fedora and Arch.
+func isAptDistro(d platform.LinuxDistro) bool {
+	return d != platform.DistroFedora && d != platform.DistroArch
 }

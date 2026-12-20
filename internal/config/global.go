@@ -107,6 +107,7 @@ type TidewaysCredentials struct {
 type DefaultServices struct {
 	MySQL         string `yaml:"mysql,omitempty"`
 	MariaDB       string `yaml:"mariadb,omitempty"`
+	Postgres      string `yaml:"postgres,omitempty"`
 	Redis         bool   `yaml:"redis,omitempty"`
 	Valkey        bool   `yaml:"valkey,omitempty"`
 	OpenSearch    string `yaml:"opensearch,omitempty"`

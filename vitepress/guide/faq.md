@@ -285,7 +285,7 @@ sudo chcon -R -t httpd_config_t ~/.magebox/certs/
 
 1. Check services are running: `magebox status`
 2. Verify Docker is running
-3. Check the specific service: `magebox logs mysql`
+3. Check the specific service: `magebox logs db`
 
 ### "The store that was requested wasn't found"
 

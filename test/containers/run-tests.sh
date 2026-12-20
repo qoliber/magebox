@@ -717,6 +717,77 @@ rm -rf "$WP_DIR"
 
 echo ""
 echo "========================================"
+echo "=== SECTION 12f: Laravel on PostgreSQL ==="
+echo "========================================"
+
+PG_DIR=/root/pg-project
+rm -rf "$PG_DIR"
+mkdir -p "$PG_DIR/public"
+cd "$PG_DIR"
+cat > .magebox.yaml <<PGEOF
+name: pg-project
+type: laravel
+domains:
+  - host: pg-project.test
+php: "8.3"
+services:
+  postgres: "18"
+PGEOF
+
+pg_endpoint_ok() {
+    magebox config --json | tr -d "[:space:]" | grep -qF "\"service\":\"postgres\",\"version\":\"18\",\"host\":\"127.0.0.1\",\"port\":54318"
+}
+
+run_test "config --json resolves PostgreSQL 18 on 54318" "pg_endpoint_ok"
+run_test "magebox start (PostgreSQL)" "magebox start 2>&1"
+run_test "status shows PostgreSQL 18" "magebox status 2>&1 | grep -q \"PostgreSQL 18\""
+run_test "start installed pdo_pgsql for PHP 8.3" "php8.3 -m | grep -qx pdo_pgsql"
+run_test "magebox stop (PostgreSQL)" "magebox stop 2>&1"
+
+sed -i "s/^type: laravel/type: magento/" .magebox.yaml
+run_test "PostgreSQL in a Magento project is rejected" "magebox config --json" true
+sed -i "s/^type: magento/type: laravel/" .magebox.yaml
+printf "  mysql: \"8.0\"\n" >> .magebox.yaml
+run_test "two database engines are rejected" "magebox config --json" true
+
+cd /root
+rm -rf "$PG_DIR"
+
+echo ""
+echo "========================================"
+echo "=== SECTION 12g: Laravel on SQLite ==="
+echo "========================================"
+
+SQLITE_DIR=/root/sqlite-project
+rm -rf "$SQLITE_DIR"
+mkdir -p "$SQLITE_DIR/public" "$SQLITE_DIR/database"
+cd "$SQLITE_DIR"
+cat > .magebox.yaml <<SQLITEEOF
+name: sqlite-project
+type: laravel
+domains:
+  - host: sqlite-project.test
+php: "8.3"
+SQLITEEOF
+printf "APP_NAME=sqlite-project\nDB_CONNECTION=sqlite\n" > .env
+
+# Take pdo_sqlite away, if the image has it, so start has to install it
+if php8.3 -m | grep -qx pdo_sqlite && command -v apt-get >/dev/null; then
+    apt-get remove -y -qq php8.3-sqlite3 >/dev/null 2>&1 || true
+fi
+run_test "magebox start (SQLite)" "magebox start 2>&1"
+run_test "start installed pdo_sqlite for PHP 8.3" "php8.3 -m | grep -qx pdo_sqlite"
+cat > check-sqlite.php <<PHPEOF
+<?php new PDO("sqlite:database/database.sqlite"); echo "sqlite-ok";
+PHPEOF
+run_test "SQLite database is usable from PHP" "php8.3 check-sqlite.php | grep -q sqlite-ok"
+run_test "magebox stop (SQLite)" "magebox stop 2>&1"
+
+cd /root
+rm -rf "$SQLITE_DIR"
+
+echo ""
+echo "========================================"
 echo "=== SECTION 13: PHP Detection ==="
 echo "========================================"
 

@@ -96,6 +96,9 @@ func runConfigShow(cmd *cobra.Command, args []string) error {
 	if cfg.DefaultServices.MariaDB != "" {
 		fmt.Printf("  %-14s %s\n", "mariadb:", cli.Highlight(cfg.DefaultServices.MariaDB))
 	}
+	if cfg.DefaultServices.Postgres != "" {
+		fmt.Printf("  %-14s %s\n", "postgres:", cli.Highlight(cfg.DefaultServices.Postgres))
+	}
 	fmt.Printf("  %-14s %s\n", "redis:", cli.Highlight(fmt.Sprintf("%v", cfg.DefaultServices.Redis)))
 	if cfg.DefaultServices.OpenSearch != "" {
 		fmt.Printf("  %-14s %s\n", "opensearch:", cli.Highlight(cfg.DefaultServices.OpenSearch))

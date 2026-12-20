@@ -58,7 +58,7 @@ magebox new mystore
 
 ## Supported Services
 
-- **Database**: MySQL 5.7, 8.0, 8.4 / MariaDB 10.4, 10.6, 11.4
+- **Database**: MySQL 5.7, 8.0, 8.4 / MariaDB 10.4–11.4 / PostgreSQL 15–19 (Laravel)
 - **Cache**: Redis / Valkey
 - **Search**: OpenSearch 2.x / Elasticsearch 7.x, 8.x
 - **Queue**: RabbitMQ
