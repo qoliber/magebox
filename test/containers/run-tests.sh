@@ -720,6 +720,9 @@ echo "========================================"
 echo "=== SECTION 12f: Laravel on PostgreSQL ==="
 echo "========================================"
 
+# The PHP 8.3 CLI: php8.3 on Debian/Ubuntu, php83 from Remi on Fedora/Rocky
+PHP83=$(command -v php8.3 || command -v php83 || echo /opt/remi/php83/root/usr/bin/php)
+
 PG_DIR=/root/pg-project
 rm -rf "$PG_DIR"
 mkdir -p "$PG_DIR/public"
@@ -741,7 +744,7 @@ pg_endpoint_ok() {
 run_test "config --json resolves PostgreSQL 18 on 54318" "pg_endpoint_ok"
 run_test "magebox start (PostgreSQL)" "magebox start 2>&1"
 run_test "status shows PostgreSQL 18" "magebox status 2>&1 | grep -q \"PostgreSQL 18\""
-run_test "start installed pdo_pgsql for PHP 8.3" "php8.3 -m | grep -qx pdo_pgsql"
+run_test "start installed pdo_pgsql for PHP 8.3" "$PHP83 -m | grep -qx pdo_pgsql"
 run_test "magebox stop (PostgreSQL)" "magebox stop 2>&1"
 
 sed -i "s/^type: laravel/type: magento/" .magebox.yaml
@@ -772,15 +775,15 @@ SQLITEEOF
 printf "APP_NAME=sqlite-project\nDB_CONNECTION=sqlite\n" > .env
 
 # Take pdo_sqlite away, if the image has it, so start has to install it
-if php8.3 -m | grep -qx pdo_sqlite && command -v apt-get >/dev/null; then
+if $PHP83 -m | grep -qx pdo_sqlite && command -v apt-get >/dev/null; then
     apt-get remove -y -qq php8.3-sqlite3 >/dev/null 2>&1 || true
 fi
 run_test "magebox start (SQLite)" "magebox start 2>&1"
-run_test "start installed pdo_sqlite for PHP 8.3" "php8.3 -m | grep -qx pdo_sqlite"
+run_test "start installed pdo_sqlite for PHP 8.3" "$PHP83 -m | grep -qx pdo_sqlite"
 cat > check-sqlite.php <<PHPEOF
 <?php new PDO("sqlite:database/database.sqlite"); echo "sqlite-ok";
 PHPEOF
-run_test "SQLite database is usable from PHP" "php8.3 check-sqlite.php | grep -q sqlite-ok"
+run_test "SQLite database is usable from PHP" "$PHP83 check-sqlite.php | grep -q sqlite-ok"
 run_test "magebox stop (SQLite)" "magebox stop 2>&1"
 
 cd /root
