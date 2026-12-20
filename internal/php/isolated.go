@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"text/template"
 	"time"
 
@@ -343,8 +342,9 @@ func (c *IsolatedFPMController) generateConfig(project *IsolatedProject) error {
 
 // start starts an isolated PHP-FPM master
 func (c *IsolatedFPMController) start(project *IsolatedProject) error {
-	// Clean up stale socket
-	_ = os.Remove(project.SocketPath)
+	// Free the socket path (see clearSockets), and allow enough open files
+	clearSockets([]string{project.SocketPath})
+	raiseChildFileLimit()
 
 	binary := c.platform.PHPFPMBinary(project.PHPVersion)
 	if binary == "" {
@@ -357,6 +357,14 @@ func (c *IsolatedFPMController) start(project *IsolatedProject) error {
 		return fmt.Errorf("failed to start: %w\nOutput: %s", err, output)
 	}
 
+	// Check that it serves: php-fpm can daemonize and then fail
+	if !waitForSocket(project.SocketPath, fpmSocketTimeout) {
+		msg := fmt.Sprintf("started, but does not accept connections on %s", project.SocketPath)
+		if tail := tailLines(c.getIsolatedLogPath(project.ProjectName, project.PHPVersion), 3); tail != "" {
+			msg += ":\n" + tail
+		}
+		return fmt.Errorf("%s", msg)
+	}
 	return nil
 }
 
@@ -370,25 +378,17 @@ func (c *IsolatedFPMController) Stop(projectName string) error {
 		return nil // Not isolated, nothing to stop
 	}
 
-	pid, err := c.getPID(project.PIDPath)
-	if err != nil {
-		// Not running
-		return nil
-	}
-
-	// Send SIGTERM
-	cmd := exec.Command("kill", fmt.Sprintf("%d", pid))
-	if err := cmd.Run(); err != nil {
-		// Try SIGKILL
-		cmd = exec.Command("kill", "-9", fmt.Sprintf("%d", pid))
-		_ = cmd.Run()
-	}
-
-	// Remove PID file and socket
-	_ = os.Remove(project.PIDPath)
+	// Stop the master and wait until it has exited, so a master started next
+	// keeps its socket
+	isolatedMaster(project).stop()
 	_ = os.Remove(project.SocketPath)
 
 	return nil
+}
+
+// isolatedMaster returns the master of an isolated project.
+func isolatedMaster(project *IsolatedProject) fpmMaster {
+	return fpmMaster{pidPath: project.PIDPath, configPath: project.ConfigPath}
 }
 
 // Restart restarts an isolated PHP-FPM master
@@ -419,13 +419,8 @@ func (c *IsolatedFPMController) IsRunning(projectName string) bool {
 		return false
 	}
 
-	pid, err := c.getPID(project.PIDPath)
-	if err != nil {
-		return false
-	}
-
-	cmd := exec.Command("kill", "-0", fmt.Sprintf("%d", pid))
-	return cmd.Run() == nil
+	_, ok := isolatedMaster(project).running()
+	return ok
 }
 
 // IsIsolated checks if a project is isolated
@@ -462,30 +457,15 @@ func (c *IsolatedFPMController) GetStatus(projectName string) (map[string]interf
 		"config_path":  project.ConfigPath,
 		"settings":     project.Settings,
 		"created_at":   project.CreatedAt,
-		"running":      c.IsRunning(projectName),
 	}
 
-	if c.IsRunning(projectName) {
-		pid, _ := c.getPID(project.PIDPath)
+	pid, running := isolatedMaster(project).running()
+	status["running"] = running
+	if running {
 		status["pid"] = pid
 	}
 
 	return status, nil
-}
-
-// getPID reads PID from file
-func (c *IsolatedFPMController) getPID(pidPath string) (int, error) {
-	data, err := os.ReadFile(pidPath)
-	if err != nil {
-		return 0, err
-	}
-
-	var pid int
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &pid); err != nil {
-		return 0, err
-	}
-
-	return pid, nil
 }
 
 // StartAllIsolated starts all registered isolated masters

@@ -207,6 +207,8 @@ php-fpm -y ~/.magebox/php/php-fpm-8.3.conf
 ```
 
 This runs PHP-FPM with `unconfined_t` SELinux context, giving full access to your project files.
+
+MageBox recognizes the master by its process title (`php-fpm: master process (~/.magebox/php/php-fpm-8.3.conf)`), not by the PID file alone, and checks after every start or reload that the project's socket accepts connections. It starts the master with up to 65536 open files, because a terminal's default of 1024 is not enough for about 60 projects on one PHP version.
 :::
 
 ::: tip PHP-FPM Management on Debian/Ubuntu

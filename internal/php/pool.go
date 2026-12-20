@@ -538,21 +538,9 @@ func (c *FPMController) getBinaryPath() string {
 	return c.platform.PHPFPMBinary(c.version)
 }
 
-// cleanupStaleSockets removes stale socket files for this PHP version
-// This prevents "Another FPM instance seems to already listen" errors when
-// PHP-FPM was killed without cleaning up its sockets
-func (c *FPMController) cleanupStaleSockets() {
-	runDir := filepath.Join(c.platform.MageBoxDir(), "run")
-	pattern := filepath.Join(runDir, fmt.Sprintf("*-php%s.sock", c.version))
-
-	sockets, err := filepath.Glob(pattern)
-	if err != nil {
-		return
-	}
-
-	for _, sock := range sockets {
-		_ = os.Remove(sock)
-	}
+// master returns the MageBox-managed master for this PHP version.
+func (c *FPMController) master() fpmMaster {
+	return fpmMaster{pidPath: c.getPIDPath(), configPath: c.getConfigPath()}
 }
 
 // GenerateConfig generates the master php-fpm.conf for MageBox
@@ -620,16 +608,11 @@ func (c *FPMController) Reload() error {
 		return nil
 	}
 
-	// macOS: use PID-based reload
-	pid, err := c.getPID()
-	if err != nil {
-		// Not running, start instead
+	// MageBox's own master: reload it, or start it when it is not running
+	if !c.IsRunning() {
 		return c.Start()
 	}
-
-	// Send SIGUSR2 to reload
-	cmd := exec.Command("kill", "-USR2", fmt.Sprintf("%d", pid))
-	if err := cmd.Run(); err != nil {
+	if err := c.master().reload(); err != nil {
 		return fmt.Errorf("failed to reload php-fpm: %w", err)
 	}
 	return nil
@@ -687,11 +670,14 @@ func (c *FPMController) Start() error {
 		return fmt.Errorf("failed to generate php-fpm config: %w", err)
 	}
 
-	// Clean up stale socket files before starting
-	// This prevents "Another FPM instance seems to already listen" errors
-	c.cleanupStaleSockets()
+	// Free the pools' socket paths: php-fpm refuses to start every pool when
+	// one of them is still in use. Only this master's pools are touched;
+	// isolated masters' sockets in the same directory stay.
+	clearSockets(poolSocketPaths(c.getPoolsDir()))
 
-	// Start php-fpm with our custom config
+	// Start php-fpm with our custom config, allowed enough open files for
+	// many pools
+	raiseChildFileLimit()
 	binary := c.getBinaryPath()
 	configPath := c.getConfigPath()
 
@@ -717,23 +703,8 @@ func (c *FPMController) Stop() error {
 		return nil
 	}
 
-	// macOS: stop dedicated process
-	pid, err := c.getPID()
-	if err != nil {
-		// Not running
-		return nil
-	}
-
-	// Send SIGTERM
-	cmd := exec.Command("kill", fmt.Sprintf("%d", pid))
-	if err := cmd.Run(); err != nil {
-		// Try SIGKILL
-		cmd = exec.Command("kill", "-9", fmt.Sprintf("%d", pid))
-		_ = cmd.Run()
-	}
-
-	// Remove PID file
-	_ = os.Remove(c.getPIDPath())
+	// MageBox's own master: stop it and wait until it has exited
+	c.master().stop()
 	return nil
 }
 
@@ -746,31 +717,51 @@ func (c *FPMController) IsRunning() bool {
 		return cmd.Run() == nil
 	}
 
-	// macOS: check PID file
-	pid, err := c.getPID()
-	if err != nil {
-		return false
-	}
-
-	// Check if process exists
-	cmd := exec.Command("kill", "-0", fmt.Sprintf("%d", pid))
-	return cmd.Run() == nil
+	// MageBox's own master: the process must be this master, not merely the
+	// PID in the PID file
+	_, ok := c.master().running()
+	return ok
 }
 
-// getPID reads the PID from the PID file
-func (c *FPMController) getPID() (int, error) {
-	pidPath := c.getPIDPath()
-	data, err := os.ReadFile(pidPath)
+// EnsureServing starts or reloads PHP-FPM so it picks up the current pools,
+// then checks that socketPath accepts connections. When it does not (the
+// master died after the reload, ran out of open files, or another process
+// took a socket), it restarts the master once and checks again. The error
+// carries the end of the PHP-FPM error log.
+func (c *FPMController) EnsureServing(socketPath string) error {
+	var err error
+	if c.IsRunning() {
+		err = c.Reload()
+	} else {
+		err = c.Start()
+	}
 	if err != nil {
-		return 0, err
+		return err
+	}
+	if waitForSocket(socketPath, fpmSocketTimeout) {
+		return nil
 	}
 
-	var pid int
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &pid); err != nil {
-		return 0, err
+	if err := c.Restart(); err != nil {
+		return err
 	}
+	if waitForSocket(socketPath, fpmSocketTimeout) {
+		return nil
+	}
+	msg := fmt.Sprintf("PHP-FPM %s does not accept connections on %s", c.version, socketPath)
+	if tail := tailLines(c.errorLogForMessages(), 3); tail != "" {
+		msg += ":\n" + tail
+	}
+	return fmt.Errorf("%s", msg)
+}
 
-	return pid, nil
+// errorLogForMessages returns the error log worth quoting: MageBox's own for
+// its master, none for a systemd-managed master that logs elsewhere.
+func (c *FPMController) errorLogForMessages() string {
+	if c.useSystemd() {
+		return ""
+	}
+	return c.getErrorLogPath()
 }
 
 // GetIncludeDirective returns the include path for all pools (deprecated - use GetIncludeDirectiveForVersion)

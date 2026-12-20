@@ -158,18 +158,11 @@ func (m *Manager) Start(projectPath string) (*StartResult, error) {
 			}
 		}
 
-		// Start or reload shared PHP-FPM to pick up new pool configuration
+		// Start or reload shared PHP-FPM to pick up the new pool, and check
+		// that the project's socket answers, restarting the master if not
 		fpmController := php.NewFPMController(m.platform, cfg.PHP)
-		if fpmController.IsRunning() {
-			// Reload to pick up new pool
-			if err := fpmController.Reload(); err != nil {
-				result.Errors = append(result.Errors, fmt.Errorf("PHP-FPM reload: %w", err))
-			}
-		} else {
-			// Start PHP-FPM
-			if err := fpmController.Start(); err != nil {
-				result.Errors = append(result.Errors, fmt.Errorf("PHP-FPM: %w", err))
-			}
+		if err := fpmController.EnsureServing(m.poolGenerator.GetSocketPath(cfg.Name, cfg.PHP)); err != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("PHP-FPM: %w", err))
 		}
 	}
 
