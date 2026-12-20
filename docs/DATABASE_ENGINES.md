@@ -72,6 +72,7 @@ Each engine has a readiness check over TCP inside the container (`mysql -h 127.0
 | Drop | `DROP DATABASE ... WITH (FORCE)`, which ends open sessions as MySQL's drop does not wait for them |
 | `db top` | `pg_stat_activity` with `\watch 2`, piped in, because psql refuses `\watch` from a second `-c` |
 | PHP | `magebox start` installs `pdo_pgsql` for the project's PHP version when it is missing, or prints the command when there is no terminal or passwordless sudo |
+| SQLite | Not an engine: there is no server to run. A Laravel project whose `.env` sets `DB_CONNECTION=sqlite` gets `pdo_sqlite` installed by `magebox start` the same way, and needs no database service |
 | phpMyAdmin | Not supported. `phpmyadmin open` prints the connection details instead. |
 
 ## Verification

@@ -549,3 +549,40 @@ func TestProjectComposeServiceNames_Database(t *testing.T) {
 		}
 	}
 }
+
+func TestRequiredDatabaseExtension(t *testing.T) {
+	tests := []struct {
+		name     string
+		cfg      *config.Config
+		env      string // .env contents, "" for no file
+		expected string // module, "" for none
+	}{
+		{"laravel on postgres", &config.Config{Type: "laravel", Services: config.Services{Postgres: &config.ServiceConfig{Enabled: true, Version: "18"}}}, "", "pdo_pgsql"},
+		{"postgres wins over a sqlite .env", &config.Config{Type: "laravel", Services: config.Services{Postgres: &config.ServiceConfig{Enabled: true, Version: "18"}}}, "DB_CONNECTION=sqlite\n", "pdo_pgsql"},
+		{"laravel on sqlite", &config.Config{Type: "laravel"}, "APP_NAME=x\nDB_CONNECTION=sqlite\n", "pdo_sqlite"},
+		{"quoted value with spaces", &config.Config{Type: "laravel"}, "  export DB_CONNECTION = \"sqlite\"\n", "pdo_sqlite"},
+		{"inline comment", &config.Config{Type: "laravel"}, "DB_CONNECTION=sqlite # local\n", "pdo_sqlite"},
+		{"last assignment wins", &config.Config{Type: "laravel"}, "DB_CONNECTION=sqlite\nDB_CONNECTION=mysql\n", ""},
+		{"commented out", &config.Config{Type: "laravel"}, "# DB_CONNECTION=sqlite\nDB_CONNECTION=mysql\n", ""},
+		{"laravel on mysql", &config.Config{Type: "laravel", Services: config.Services{MySQL: &config.ServiceConfig{Enabled: true, Version: "8.0"}}}, "DB_CONNECTION=mysql\n", ""},
+		{"laravel without .env", &config.Config{Type: "laravel"}, "", ""},
+		{"magento ignores .env", &config.Config{}, "DB_CONNECTION=sqlite\n", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.env != "" {
+				if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(tt.env), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := ""
+			if ext := requiredDatabaseExtension(dir, tt.cfg); ext != nil {
+				got = ext.module
+			}
+			if got != tt.expected {
+				t.Errorf("requiredDatabaseExtension() = %q, want %q", got, tt.expected)
+			}
+		})
+	}
+}

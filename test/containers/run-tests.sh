@@ -755,6 +755,39 @@ rm -rf "$PG_DIR"
 
 echo ""
 echo "========================================"
+echo "=== SECTION 12g: Laravel on SQLite ==="
+echo "========================================"
+
+SQLITE_DIR=/root/sqlite-project
+rm -rf "$SQLITE_DIR"
+mkdir -p "$SQLITE_DIR/public" "$SQLITE_DIR/database"
+cd "$SQLITE_DIR"
+cat > .magebox.yaml <<SQLITEEOF
+name: sqlite-project
+type: laravel
+domains:
+  - host: sqlite-project.test
+php: "8.3"
+SQLITEEOF
+printf "APP_NAME=sqlite-project\nDB_CONNECTION=sqlite\n" > .env
+
+# Take pdo_sqlite away, if the image has it, so start has to install it
+if php8.3 -m | grep -qx pdo_sqlite && command -v apt-get >/dev/null; then
+    apt-get remove -y -qq php8.3-sqlite3 >/dev/null 2>&1 || true
+fi
+run_test "magebox start (SQLite)" "magebox start 2>&1"
+run_test "start installed pdo_sqlite for PHP 8.3" "php8.3 -m | grep -qx pdo_sqlite"
+cat > check-sqlite.php <<PHPEOF
+<?php new PDO("sqlite:database/database.sqlite"); echo "sqlite-ok";
+PHPEOF
+run_test "SQLite database is usable from PHP" "php8.3 check-sqlite.php | grep -q sqlite-ok"
+run_test "magebox stop (SQLite)" "magebox stop 2>&1"
+
+cd /root
+rm -rf "$SQLITE_DIR"
+
+echo ""
+echo "========================================"
 echo "=== SECTION 13: PHP Detection ==="
 echo "========================================"
 

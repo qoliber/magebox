@@ -128,6 +128,16 @@ All `magebox db` commands work with PostgreSQL: `shell` opens `psql`, `import` a
 
 Only one database engine can be set per project, and PostgreSQL is only available for `type: laravel`.
 
+### SQLite
+
+SQLite needs no service: the database is a file in the project, so leave the database out of `services` and keep Laravel's own settings:
+
+```env
+DB_CONNECTION=sqlite
+```
+
+When `.env` sets `DB_CONNECTION=sqlite`, `magebox start` checks that the project's PHP version has `pdo_sqlite` and installs it when it is missing. Homebrew's PHP includes it, but some Linux distributions package it separately (`php8.3-sqlite3` on Debian and Ubuntu). Without a terminal to ask for the sudo password, it prints the command to run instead. The `magebox db` commands work only with a database service, so use `php artisan db` or the `sqlite3` client for an SQLite file.
+
 ### Redis Connection
 
 ```env

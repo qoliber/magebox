@@ -91,7 +91,7 @@ func (m *Manager) Start(projectPath string) (*StartResult, error) {
 
 	// Install the PHP extension the project's database needs, before PHP-FPM
 	// is started or reloaded below so it loads
-	if msg, err := m.ensurePHPDatabaseExtension(cfg); err != nil {
+	if msg, err := m.ensurePHPDatabaseExtension(projectPath, cfg); err != nil {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("PHP extension: %v", err))
 	} else if msg != "" {
 		result.Warnings = append(result.Warnings, msg)
@@ -521,32 +521,80 @@ func (m *Manager) collectAllProjectConfigs(currentCfg *config.Config) []*config.
 // start of MySQL initializes its data directory, which can take a minute.
 const databaseReadyTimeout = 2 * time.Minute
 
-// ensurePHPDatabaseExtension installs pdo_pgsql for the project's PHP version
-// when the project uses PostgreSQL and PHP lacks it. MySQL support is part of
-// every PHP that MageBox installs. Without a terminal or passwordless sudo it
-// returns the command to run instead.
-func (m *Manager) ensurePHPDatabaseExtension(cfg *config.Config) (string, error) {
-	db, err := cfg.Services.Database()
-	if err != nil || db == nil || db.Engine.Family() != database.PostgresFamily {
+// phpDatabaseExtension names a PHP extension a project's database needs: the
+// PDO driver PHP loads, the reason it is needed and the extension to install.
+type phpDatabaseExtension struct {
+	module  string // as listed by php -m, e.g. pdo_pgsql
+	reason  string // what needs it, for messages
+	install string // name for php.ExtensionManager, e.g. pgsql
+}
+
+// requiredDatabaseExtension returns the PDO driver the project's database
+// needs, or nil when PHP needs nothing extra. PostgreSQL needs pdo_pgsql. A
+// Laravel project whose .env sets DB_CONNECTION=sqlite needs pdo_sqlite, which
+// some distributions package apart from PHP itself. MySQL and MariaDB need
+// pdo_mysql, which MageBox installs with PHP.
+func requiredDatabaseExtension(projectPath string, cfg *config.Config) *phpDatabaseExtension {
+	if db, err := cfg.Services.Database(); err == nil && db != nil && db.Engine.Family() == database.PostgresFamily {
+		return &phpDatabaseExtension{module: "pdo_pgsql", reason: "PostgreSQL", install: "pgsql"}
+	}
+	if cfg.GetType() == config.ProjectTypeLaravel && envValue(filepath.Join(projectPath, ".env"), "DB_CONNECTION") == "sqlite" {
+		return &phpDatabaseExtension{module: "pdo_sqlite", reason: "SQLite (DB_CONNECTION=sqlite in .env)", install: "sqlite3"}
+	}
+	return nil
+}
+
+// envValue returns the value of key in a dotenv file, unquoted, or "" when
+// the file or the key is missing.
+func envValue(path, key string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	value := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
+		name, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(name) != key {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+			v = v[1 : len(v)-1]
+		} else if i := strings.Index(v, " #"); i >= 0 {
+			v = strings.TrimSpace(v[:i])
+		}
+		value = v // the last assignment wins, as in Laravel
+	}
+	return value
+}
+
+// ensurePHPDatabaseExtension installs the PDO driver the project's database
+// needs (see requiredDatabaseExtension) for its PHP version when it is
+// missing. It returns a message for the user, and the install command when
+// the driver cannot be installed now.
+func (m *Manager) ensurePHPDatabaseExtension(projectPath string, cfg *config.Config) (string, error) {
+	ext := requiredDatabaseExtension(projectPath, cfg)
+	if ext == nil {
 		return "", nil
 	}
 	phpBin := m.platform.PHPBinary(cfg.PHP)
-	if php.HasExtension(phpBin, "pdo_pgsql") {
+	if php.HasExtension(phpBin, ext.module) {
 		return "", nil
 	}
 
 	mgr := php.NewExtensionManager(m.platform)
-	installCmd := mgr.InstallCommand("pgsql", cfg.PHP)
+	installCmd := mgr.InstallCommand(ext.install, cfg.PHP)
 	if !canRunSudo() {
-		return fmt.Sprintf("PHP %s lacks pdo_pgsql, which PostgreSQL needs. Install it with: %s", cfg.PHP, installCmd), nil
+		return fmt.Sprintf("PHP %s lacks %s, which %s needs. Install it with: %s", cfg.PHP, ext.module, ext.reason, installCmd), nil
 	}
-	if errs := mgr.Install([]string{"pgsql"}, cfg.PHP); len(errs) > 0 {
-		return "", fmt.Errorf("installing pdo_pgsql for PHP %s failed (%v), install it with: %s", cfg.PHP, errs[0], installCmd)
+	if errs := mgr.Install([]string{ext.install}, cfg.PHP); len(errs) > 0 {
+		return "", fmt.Errorf("installing %s for PHP %s failed (%v), install it with: %s", ext.module, cfg.PHP, errs[0], installCmd)
 	}
-	if !php.HasExtension(phpBin, "pdo_pgsql") {
-		return "", fmt.Errorf("PHP %s still lacks pdo_pgsql, install it with: %s", cfg.PHP, installCmd)
+	if !php.HasExtension(phpBin, ext.module) {
+		return "", fmt.Errorf("PHP %s still lacks %s, install it with: %s", cfg.PHP, ext.module, installCmd)
 	}
-	return fmt.Sprintf("Installed pdo_pgsql for PHP %s", cfg.PHP), nil
+	return fmt.Sprintf("Installed %s for PHP %s", ext.module, cfg.PHP), nil
 }
 
 // canRunSudo reports whether packages can be installed now: as root, or
