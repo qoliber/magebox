@@ -139,16 +139,16 @@ When multiple domains are configured, multitail shows them in a split-screen lay
 | `404 Not Found` | Wrong document root (should be `pub`) |
 | `connect() failed` | PHP-FPM socket not found |
 
-### `magebox logs mysql`
+### `magebox logs db`
 
-Stream logs from the MySQL or MariaDB Docker container.
+Stream logs from the project's database container: MySQL, MariaDB or PostgreSQL.
 
 ```bash
-magebox logs mysql          # Stream container logs
-magebox logs mysql -n 200   # Show last 200 lines
+magebox logs db          # Stream container logs
+magebox logs db -n 200   # Show last 200 lines
 ```
 
-Uses `docker compose logs` under the hood. Automatically detects whether your project uses MySQL or MariaDB. Press `Ctrl+C` to stop.
+Uses `docker compose logs` under the hood and picks the container from the project's `services`. `magebox logs mysql` still works as an alias. Press `Ctrl+C` to stop.
 
 ### `magebox logs redis`
 

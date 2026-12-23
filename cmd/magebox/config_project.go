@@ -7,14 +7,17 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"qoliber/magebox/internal/config"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/docker"
 )
 
 type projectEndpoint struct {
-	Service string `json:"service"`
-	Version string `json:"version,omitempty"`
-	Host    string `json:"host"`
-	Port    int    `json:"port"`
+	Service  string `json:"service"`
+	Version  string `json:"version,omitempty"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	User     string `json:"user,omitempty"`
+	Password string `json:"password,omitempty"`
 }
 
 type projectDomain struct {
@@ -69,8 +72,15 @@ func runConfigProject(cmd *cobra.Command, args []string) error {
 	}
 
 	result.Derived.DatabaseName = cfg.DatabaseName()
-	if db, err := getDbInfo(cfg); err == nil {
-		result.Derived.Database = &projectEndpoint{Service: db.Type, Version: db.Version, Host: "127.0.0.1", Port: db.Port}
+	if db, err := projectDatabase(cfg); err == nil {
+		result.Derived.Database = &projectEndpoint{
+			Service:  db.Engine.Name(),
+			Version:  db.Version,
+			Host:     "127.0.0.1",
+			Port:     db.HostPort(),
+			User:     database.User,
+			Password: database.Password,
+		}
 	}
 	if cfg.Services.HasCacheService() {
 		name := cfg.Services.GetCacheServiceName()

@@ -105,11 +105,14 @@ The `config show` command also displays default service settings. These are conf
 ```yaml
 default_services:
   mysql: "8.0"
+  postgres: "18"       # optional; new Laravel projects use PostgreSQL
   redis: true          # or valkey: true
   opensearch: "2.19.4"
   rabbitmq: false
   mailpit: true
 ```
+
+The default version of each database engine is also published on the engine's standard port: 3306 for MySQL (or MariaDB, when no MySQL container runs) and 5432 for PostgreSQL. See [`default_services`](/reference/config-options#default-services).
 
 ### Profiling
 

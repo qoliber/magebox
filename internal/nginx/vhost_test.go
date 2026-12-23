@@ -882,3 +882,82 @@ func TestIncludeDirective_UsesCorrectPath(t *testing.T) {
 		})
 	}
 }
+
+func TestGetVhostTemplateName(t *testing.T) {
+	tests := []struct {
+		projectType string
+		expected    string
+	}{
+		{config.ProjectTypeMagento, "vhost.conf.tmpl"},
+		{"", "vhost.conf.tmpl"},
+		{config.ProjectTypeLaravel, "vhost-laravel.conf.tmpl"},
+		{config.ProjectTypeWordPress, "vhost-wordpress.conf.tmpl"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.projectType, func(t *testing.T) {
+			if got := getVhostTemplateName(tt.projectType); got != tt.expected {
+				t.Errorf("getVhostTemplateName(%q) = %q, want %q", tt.projectType, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestVhostGenerator_GenerateWordPress(t *testing.T) {
+	g, tmpDir := setupTestGenerator(t)
+
+	// A classic WordPress checkout: core in the project directory itself
+	projectPath := filepath.Join(tmpDir, "projects", "myblog")
+	if err := os.MkdirAll(projectPath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectPath, "wp-load.php"), []byte("<?php\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Name:    "myblog",
+		Type:    config.ProjectTypeWordPress,
+		Domains: []config.Domain{{Host: "myblog.test"}},
+		PHP:     "8.3",
+	}
+	if err := g.Generate(cfg, projectPath); err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+
+	content, err := os.ReadFile(filepath.Join(g.vhostsDir, "myblog-myblog.test.conf"))
+	if err != nil {
+		t.Fatalf("Failed to read vhost file: %v", err)
+	}
+	contentStr := string(content)
+
+	for _, want := range []string{
+		"(WordPress)",
+		"root " + projectPath + ";",
+		"try_files $uri $uri/ /index.php$is_args$args;",
+		"client_max_body_size 64m;",
+		"location = /robots.txt {",
+		`location ~* ^/(?:wp-content|app)/uploads/.*\.php$ {`,
+		"fastcgi_pass fastcgi_backend_myblog;",
+	} {
+		if !strings.Contains(contentStr, want) {
+			t.Errorf("WordPress vhost should contain %q", want)
+		}
+	}
+	for _, unwanted := range []string{"MAGE_ROOT", "MAGE_RUN_CODE", "location /static/"} {
+		if strings.Contains(contentStr, unwanted) {
+			t.Errorf("WordPress vhost should not contain %q", unwanted)
+		}
+	}
+
+	// The uploads rule must come before the PHP handler: nginx uses the first
+	// regex location that matches.
+	if strings.Index(contentStr, "uploads/") > strings.Index(contentStr, `location ~ \.php$`) {
+		t.Error("uploads PHP deny rule must precede the PHP location")
+	}
+}
+
+func TestWordPressVhostTemplateValidity(t *testing.T) {
+	if _, err := template.New("vhost-wordpress").Parse(vhostWordPressTemplateEmbed); err != nil {
+		t.Fatalf("WordPress vhost template parsing failed: %v", err)
+	}
+}

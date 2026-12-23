@@ -40,6 +40,13 @@ Interactively prompts for the PHP version. The default is derived from the proje
 **Arguments:**
 - `name` - Project name (optional, defaults to directory name)
 
+**Options:**
+- `--type` - Project type: `magento` (default), `laravel` or `wordpress`. See [Laravel Support](/guide/laravel) and [WordPress Support](/guide/wordpress)
+
+```bash
+magebox init --type wordpress
+```
+
 ---
 
 ### `magebox start`
@@ -185,6 +192,7 @@ magebox worktree create b2b-case                 # new branch b2b-case from the 
 magebox worktree create hotfix release/2.4       # check out an existing branch
 magebox worktree create b2b-case --no-open       # do not open the browser
 magebox worktree create qa --strip @development  # copy sales, quotes, logs etc. without data
+magebox worktree create qa --link-media          # link pub/media instead of copying it
 ```
 
 The worktree is created in `.claude/worktrees/<name>` inside the main project, the same location Claude Code uses. For `~/boxes/mystore`, that is `~/boxes/mystore/.claude/worktrees/b2b-case`. MageBox adds `/.claude/worktrees/` to `.git/info/exclude` if it is not ignored yet, so the main project's `git status` stays clean. Without a `[branch]`, MageBox checks out the branch `<name>`, or creates it from the current HEAD if it does not exist.
@@ -194,13 +202,17 @@ MageBox then sets the worktree up as its own project:
 | Step | What happens |
 |------|--------------|
 | Project config | Writes `.magebox.local.yaml`. `.<name>` is appended to the project `name` (`mystore` becomes `mystore.b2b-case`) and inserted before the TLD of every `host` (`mystore.test` becomes `mystore.b2b-case.test`). [`database_name`](config-options.md#database-name) is set to `mystore_b2b_case`, so `magebox db` commands use the worktree database. The file is added to `.git/info/exclude`. |
-| Dependencies | Copies `vendor/`, `auth.json`, `pub/media` and every `node_modules/` directory from the main project. On APFS, btrfs and XFS this is a copy-on-write clone: it is instant and uses no extra disk space. `generated/`, `var/` and `pub/static` are not copied, because Magento rebuilds them. Each dependency is copied only once: packages you add or remove in the worktree stay that way. |
+| Ignored files | Copies the files git ignores from the main project, because a checkout does not contain them: `vendor/`, `node_modules/`, `pub/media`, `auth.json` and, in projects that ignore them, Magento's base files such as `bin/magento` and `pub/index.php`. On APFS, btrfs and XFS this is a copy-on-write clone, which uses no extra disk space. `generated/`, `var/` and `pub/static` are not copied, because Magento rebuilds them. Files that already exist in the worktree are never overwritten. Untracked files that git does not ignore are not copied. |
 | Composer | Runs `composer install` when `vendor/` does not hold exactly the packages in the worktree's own `composer.lock`, for example after checking out a branch with other packages. |
 | `app/etc/env.php` | Derived from the main project's `env.php` on every run, so the crypt key and other settings stay the same. MageBox changes the database name, the cache `id_prefix` and the search index prefix, and rewrites hosts to the worktree hosts. If the project uses RabbitMQ, the worktree gets its own virtual host (named like its database), so its queues are not shared with the main project. For every domain it writes the base URL (`base_url`, `base_link_url`), empty `base_static_url` and `base_media_url` (so Magento derives them from the base URL instead of using a CDN URL from the database) and an empty cookie domain into the scope that domain serves: the store or website of its `store_code`, or the default scope. The default scope, used by the admin, always gets the first domain if no domain serves it, and a custom admin URL is turned off. Settings in `env.php` take precedence over the database, so production URLs in a copied database are never used. Then `app:config:import` runs if Magento reports changed configuration. Do not edit the worktree's `env.php` by hand, because it is overwritten on every run. |
 | Database | The database named in the main project's `env.php` is copied unchanged into the worktree database (`mystore_b2b_case`), with a progress indicator. Tables that cannot be dumped (for example a table left in the data dictionary without its data) are skipped and reported. With `--strip`, the tables you name are created empty. If a copy fails, the next run drops the incomplete database and copies it again. Ctrl-C stops the copy, also inside the database container, and removes the incomplete database. |
 | Magento | Runs `setup:upgrade` if `setup:db:status` reports pending changes. Builds the `catalogsearch_fulltext` index if the worktree has no search indexes yet. |
 
 The worktree uses the same Docker services as the main project (MySQL, OpenSearch, Redis, RabbitMQ and so on). It is isolated through its own database, index prefix, cache prefix and RabbitMQ virtual host. Redis databases are shared: `cache:clean` only affects the worktree, but `cache:flush` empties the whole Redis cache database, including the main project's cache.
+
+With `--link-media`, `pub/media` is linked to the main project instead of copied. Use it for a large media folder on a filesystem without copy-on-write, such as ext4. The media is then shared: an image you change or delete in the worktree changes in the main project too. It only applies when the worktree has no media yet.
+
+In Laravel and WordPress projects, `.env`, `wp-config.php` and `bootstrap/cache` are not copied, because they point to the main project's database. Create them in the worktree yourself. PostgreSQL databases are not copied; the worktree starts with an empty one.
 
 Every step checks the current state first. Running `create` (or `magebox open <name>`) again only redoes what is missing. An existing database with tables is never overwritten.
 
@@ -644,9 +656,11 @@ The phar is installed in `~/.magebox/magerun/` and never re-downloaded automatic
 
 ## Database Commands
 
+The `db` commands work with every database engine: MySQL, MariaDB and PostgreSQL. They run the engine's own client inside the project's database container (`mysql` or `mariadb`, `mysqldump` or `mariadb-dump`, `psql`, `pg_dump`), so nothing needs to be installed on your machine. A snapshot or export from one engine cannot be imported into another.
+
 ### `magebox db shell`
 
-Open MySQL/MariaDB shell.
+Open the database client on the project's database: `mysql` (or `mariadb` from MariaDB 11.0) or `psql`.
 
 ```bash
 magebox db shell
@@ -742,7 +756,7 @@ Monitor database processes in real time.
 magebox db top
 ```
 
-Uses [innotop](https://github.com/innotop/innotop) when installed for a full-featured TUI, falling back to `mysqladmin processlist` otherwise. Connects to the project's database container automatically.
+For MySQL and MariaDB, uses [innotop](https://github.com/innotop/innotop) when installed for a full-featured TUI, falling back to `mysqladmin processlist` otherwise. For PostgreSQL, shows the client sessions from `pg_stat_activity`, refreshed every two seconds. Connects to the project's database container automatically.
 
 Press `Ctrl+C` to stop.
 
@@ -930,16 +944,16 @@ Shows per-domain access and error logs from `~/.magebox/logs/nginx/`. With multi
 
 ---
 
-### `magebox logs mysql`
+### `magebox logs db`
 
-Stream MySQL/MariaDB Docker container logs.
+Stream the project's database container logs: MySQL, MariaDB or PostgreSQL.
 
 ```bash
-magebox logs mysql          # Stream logs (Ctrl+C to stop)
-magebox logs mysql -n 200   # Show last 200 lines
+magebox logs db          # Stream logs (Ctrl+C to stop)
+magebox logs db -n 200   # Show last 200 lines
 ```
 
-Auto-detects whether the project uses MySQL or MariaDB.
+`magebox logs mysql` still works as an alias.
 
 ---
 
@@ -1222,7 +1236,7 @@ magebox phpmyadmin open
 
 Requires phpMyAdmin to be enabled (otherwise it tells you to run `magebox phpmyadmin enable`). If it is enabled but the container is stopped, it starts the container first and then opens the browser. Returns a clear message if Docker itself is not running.
 
-Run inside a project, it opens that project's database on the server that matches the project's MySQL or MariaDB version. If the phpMyAdmin container does not know that database server yet, for example because it was created before the project was started, it is recreated first. Outside a project it opens the start page.
+Run inside a project, it opens that project's database on the server that matches the project's MySQL or MariaDB version. phpMyAdmin does not support PostgreSQL; in a PostgreSQL project it opens the start page and prints the host, port and credentials to use with a PostgreSQL client instead. If the phpMyAdmin container does not know that database server yet, for example because it was created before the project was started, it is recreated first. Outside a project it opens the start page.
 
 ## Expose Commands
 
@@ -1482,7 +1496,7 @@ magebox domain add api.store.test --root=pub --ssl=false
 **Options:**
 - `--store-code` - Magento store or website code (sets `MAGE_RUN_CODE` for this host)
 - `--store-type` - What the code refers to: `store` (default) or `website` (sets `MAGE_RUN_TYPE`)
-- `--root` - Document root relative to project (default: `pub`)
+- `--root` - Document root relative to project (default: discovered, then `pub` for Magento, `public` for Laravel, the project directory for WordPress)
 - `--ssl` - Enable SSL for the domain (default: `true`)
 
 Automatically generates SSL certificate, creates nginx vhost, and reloads nginx.
@@ -1528,7 +1542,9 @@ you would the configuration files.
 
 `derived` contains `database_name`, `database`, `cache`, `search`, and
 `domains`. Each enabled service endpoint has `service`, `host`, `port`, and,
-when configured, `version`; absent services are `null`. Domains include the
+when configured, `version`; absent services are `null`. The `database`
+endpoint also has `user` and `password`, and its `service` is `mysql`,
+`mariadb` or `postgres`. Domains include the
 resolved `root`, `ssl`, `store_code`, and `store_type`. The database, cache,
 and search selections follow MageBox's usual service precedence. Ports are the
 host ports used by MageBox's shared services, not a check that a service is

@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"qoliber/magebox/internal/config"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/platform"
 	"qoliber/magebox/internal/varnish"
 	"qoliber/magebox/internal/verbose"
@@ -100,10 +101,7 @@ func buildComposeCmd(composeFile string, args ...string) *exec.Cmd {
 
 // Default database credentials
 const (
-	DefaultDBRootPassword = "magebox"
-	// StandardDBPort is the standard MySQL/MariaDB port (3306) that is additionally
-	// exposed for the default database service, alongside its version-specific port.
-	StandardDBPort = 3306
+	DefaultDBRootPassword = database.Password
 	// StandardSearchPort is the fixed host port for the single shared OpenSearch
 	// container (also the container-internal port for both search engines).
 	StandardSearchPort = 9200
@@ -118,29 +116,6 @@ const (
 	DefaultRabbitMQUser = "guest"
 	DefaultRabbitMQPass = "guest"
 )
-
-// DBClientBin returns the SQL client binary name for the given database type and version.
-// MariaDB 11.0+ removed the mysql/mysqldump/mysqladmin symlinks; use the native binary names instead.
-func DBClientBin(dbType, version string) string {
-	if dbType == "mariadb" {
-		parts := strings.SplitN(version, ".", 2)
-		if major, err := strconv.Atoi(parts[0]); err == nil && major >= 11 {
-			return "mariadb"
-		}
-	}
-	return "mysql"
-}
-
-// DBDumpBin returns the dump binary name for the given database type and version.
-func DBDumpBin(dbType, version string) string {
-	if dbType == "mariadb" {
-		parts := strings.SplitN(version, ".", 2)
-		if major, err := strconv.Atoi(parts[0]); err == nil && major >= 11 {
-			return "mariadb-dump"
-		}
-	}
-	return "mysqldump"
-}
 
 // ComposeGenerator generates Docker Compose configurations for global services
 type ComposeGenerator struct {
@@ -226,17 +201,10 @@ func (g *ComposeGenerator) GenerateGlobalServices(configs []*config.Config) erro
 	// Load global config to determine default service versions.
 	// The default gets an additional standard port mapping.
 	globalCfg, _ := config.LoadGlobalConfig(g.platform.HomeDir)
-	defaultMySQL := "8.0"
-	defaultMariaDB := ""
+	defaultDB := defaultDatabaseVersions(globalCfg)
 	defaultOpenSearch := ""
 	defaultElasticsearch := ""
 	if globalCfg != nil {
-		if globalCfg.DefaultServices.MySQL != "" {
-			defaultMySQL = globalCfg.DefaultServices.MySQL
-		}
-		if globalCfg.DefaultServices.MariaDB != "" {
-			defaultMariaDB = globalCfg.DefaultServices.MariaDB
-		}
 		if globalCfg.DefaultServices.OpenSearch != "" {
 			defaultOpenSearch = globalCfg.DefaultServices.OpenSearch
 		}
@@ -245,23 +213,11 @@ func (g *ComposeGenerator) GenerateGlobalServices(configs []*config.Config) erro
 		}
 	}
 
-	// Only the global default DB version gets the standard port 3306.
-	// MySQL default takes precedence over MariaDB default if both are configured.
-
-	// Add MySQL services
-	for version, svcCfg := range requiredServices.mysql {
-		serviceName := fmt.Sprintf("mysql%s", strings.ReplaceAll(version, ".", ""))
-		addStdPort := version == defaultMySQL
-		compose.Services[serviceName] = g.getMySQLService(svcCfg, addStdPort)
-		compose.Volumes[fmt.Sprintf("mysql%s_data", strings.ReplaceAll(version, ".", ""))] = ComposeVolume{}
-	}
-
-	// Add MariaDB services
-	for version, svcCfg := range requiredServices.mariadb {
-		serviceName := fmt.Sprintf("mariadb%s", strings.ReplaceAll(version, ".", ""))
-		addStdPort := len(requiredServices.mysql) == 0 && version == defaultMariaDB
-		compose.Services[serviceName] = g.getMariaDBService(svcCfg, addStdPort)
-		compose.Volumes[fmt.Sprintf("mariadb%s_data", strings.ReplaceAll(version, ".", ""))] = ComposeVolume{}
+	// Add one container per database engine and version
+	stdPort := requiredServices.standardPortOwners(defaultDB)
+	for key, req := range requiredServices.databases {
+		compose.Services[req.instance.ServiceName()] = g.getDatabaseService(req.instance, req.memory, stdPort[key])
+		compose.Volumes[req.instance.VolumeName()] = ComposeVolume{}
 	}
 
 	// Add Redis or Valkey (cache service)
@@ -307,7 +263,7 @@ func (g *ComposeGenerator) GenerateGlobalServices(configs []*config.Config) erro
 		if requiredServices.phpmyadmin != nil && requiredServices.phpmyadmin.Port > 0 {
 			port = requiredServices.phpmyadmin.Port
 		}
-		compose.Services["phpmyadmin"] = g.getPhpMyAdminService(requiredServices.dbHosts(defaultMySQL, defaultMariaDB), port)
+		compose.Services["phpmyadmin"] = g.getPhpMyAdminService(requiredServices.dbHosts(defaultDB), port)
 	}
 
 	// Add Varnish if needed
@@ -336,8 +292,7 @@ func (g *ComposeGenerator) GenerateGlobalServices(configs []*config.Config) erro
 
 // requiredServices tracks which services are needed
 type requiredServices struct {
-	mysql         map[string]*config.ServiceConfig
-	mariadb       map[string]*config.ServiceConfig
+	databases     map[string]databaseRequirement // keyed by compose service name
 	redis         bool
 	valkey        bool
 	opensearch    map[string]*config.ServiceConfig
@@ -348,36 +303,110 @@ type requiredServices struct {
 	// Note: Mailpit is always enabled for local dev safety, not tracked here
 }
 
-// dbHosts returns the container name of every database service, for
-// phpMyAdmin's server list.
+// databaseRequirement is one database container some project needs.
+type databaseRequirement struct {
+	instance database.Instance
+	memory   string // the largest memory any project asks for
+}
+
+// defaultDatabaseVersions returns the global default version of each engine,
+// keyed by engine name. MySQL defaults to 8.0, as it always has.
+func defaultDatabaseVersions(globalCfg *config.GlobalConfig) map[string]string {
+	defaults := map[string]string{"mysql": "8.0"}
+	if globalCfg == nil {
+		return defaults
+	}
+	if v := globalCfg.DefaultServices.MySQL; v != "" {
+		defaults["mysql"] = v
+	}
+	if v := globalCfg.DefaultServices.MariaDB; v != "" {
+		defaults["mariadb"] = v
+	}
+	if v := globalCfg.DefaultServices.Postgres; v != "" {
+		defaults["postgres"] = v
+	}
+	return defaults
+}
+
+// sortedDatabases returns the required instances by engine (database.Names
+// order), then version.
+func (rs *requiredServices) sortedDatabases() []databaseRequirement {
+	order := map[string]int{}
+	for i, name := range database.Names() {
+		order[name] = i
+	}
+	reqs := make([]databaseRequirement, 0, len(rs.databases))
+	for _, r := range rs.databases {
+		reqs = append(reqs, r)
+	}
+	sort.Slice(reqs, func(i, j int) bool {
+		a, b := reqs[i].instance, reqs[j].instance
+		if a.Engine.Name() != b.Engine.Name() {
+			return order[a.Engine.Name()] < order[b.Engine.Name()]
+		}
+		return compareVersionStrings(a.Version, b.Version) < 0
+	})
+	return reqs
+}
+
+// standardPortOwners decides which containers also get their engine's
+// standard port (3306, 5432): the global default version of an engine, unless
+// an earlier engine with the same standard port has any container. So MySQL's
+// default gets 3306 before MariaDB's, and MariaDB's default only when no MySQL
+// container runs at all.
+func (rs *requiredServices) standardPortOwners(defaults map[string]string) map[string]bool {
+	owners := map[string]bool{}
+	claimed := map[int]bool{}
+	for _, e := range database.Engines() {
+		var mine []databaseRequirement
+		for _, r := range rs.databases {
+			if r.instance.Engine.Name() == e.Name() {
+				mine = append(mine, r)
+			}
+		}
+		if len(mine) == 0 {
+			continue
+		}
+		if !claimed[e.StandardPort()] {
+			for _, r := range mine {
+				if r.instance.Version == defaults[e.Name()] {
+					owners[r.instance.ServiceName()] = true
+				}
+			}
+		}
+		claimed[e.StandardPort()] = true
+	}
+	return owners
+}
+
+// dbHosts returns the container name of every MySQL-family database service,
+// for phpMyAdmin's server list.
 //
 // phpMyAdmin addresses a server by its position in that list, so the order must
 // not depend on map iteration: the default MySQL version comes first, else the
 // default MariaDB version, then MySQL and MariaDB each in version order.
-func (rs *requiredServices) dbHosts(defaultMySQL, defaultMariaDB string) []string {
+func (rs *requiredServices) dbHosts(defaults map[string]string) []string {
 	var hosts []string
 	first := ""
-	if _, ok := rs.mysql[defaultMySQL]; ok && defaultMySQL != "" {
-		first = "magebox-mysql-" + defaultMySQL
-	} else if _, ok := rs.mariadb[defaultMariaDB]; ok && defaultMariaDB != "" {
-		first = "magebox-mariadb-" + defaultMariaDB
+	for _, name := range []string{"mysql", "mariadb"} {
+		if v := defaults[name]; v != "" {
+			if inst, err := database.New(name, v); err == nil {
+				if _, ok := rs.databases[inst.ServiceName()]; ok {
+					first = inst.ContainerName()
+					break
+				}
+			}
+		}
 	}
 	if first != "" {
 		hosts = append(hosts, first)
 	}
-	for _, engine := range []struct {
-		name     string
-		versions map[string]*config.ServiceConfig
-	}{{"mysql", rs.mysql}, {"mariadb", rs.mariadb}} {
-		versions := make([]string, 0, len(engine.versions))
-		for v := range engine.versions {
-			versions = append(versions, v)
+	for _, r := range rs.sortedDatabases() {
+		if r.instance.Engine.Family() != database.MySQLFamily {
+			continue
 		}
-		sort.Slice(versions, func(i, j int) bool { return compareVersionStrings(versions[i], versions[j]) < 0 })
-		for _, v := range versions {
-			if host := fmt.Sprintf("magebox-%s-%s", engine.name, v); host != first {
-				hosts = append(hosts, host)
-			}
+		if host := r.instance.ContainerName(); host != first {
+			hosts = append(hosts, host)
 		}
 	}
 	return hosts
@@ -386,18 +415,24 @@ func (rs *requiredServices) dbHosts(defaultMySQL, defaultMariaDB string) []strin
 // collectRequiredServices collects all required services from configs
 func (g *ComposeGenerator) collectRequiredServices(configs []*config.Config) requiredServices {
 	rs := requiredServices{
-		mysql:         make(map[string]*config.ServiceConfig),
-		mariadb:       make(map[string]*config.ServiceConfig),
+		databases:     make(map[string]databaseRequirement),
 		opensearch:    make(map[string]*config.ServiceConfig),
 		elasticsearch: make(map[string]*config.ServiceConfig),
 	}
 
 	for _, cfg := range configs {
-		if cfg.Services.HasMySQL() {
-			rs.mysql[cfg.Services.MySQL.Version] = cfg.Services.MySQL
-		}
-		if cfg.Services.HasMariaDB() {
-			rs.mariadb[cfg.Services.MariaDB.Version] = cfg.Services.MariaDB
+		// A project with an invalid database setting fails validation on
+		// load; it cannot get here, and is skipped if it does.
+		if inst, err := cfg.Services.Database(); err == nil && inst != nil {
+			key := inst.ServiceName()
+			req, seen := rs.databases[key]
+			if !seen {
+				req = databaseRequirement{instance: *inst}
+			}
+			if memory := cfg.Services.GetDatabaseService().Memory; parseMemoryToBytes(memory) > parseMemoryToBytes(req.memory) {
+				req.memory = memory
+			}
+			rs.databases[key] = req
 		}
 		if cfg.Services.HasRedis() {
 			rs.redis = true
@@ -480,91 +515,36 @@ func parseMemoryToBytes(s string) int64 {
 	return int64(n * float64(mult))
 }
 
-// getMySQLService returns a MySQL service configuration
-func (g *ComposeGenerator) getMySQLService(svcCfg *config.ServiceConfig, addStandardPort bool) ComposeService {
-	version := svcCfg.Version
-	port := g.getMySQLPort(version)
+// getDatabaseService returns the compose service for one database instance.
+// addStandardPort also publishes the engine's standard port (3306, 5432).
+func (g *ComposeGenerator) getDatabaseService(inst database.Instance, memory string, addStandardPort bool) ComposeService {
+	c := inst.Engine.Container(inst.Version, memory)
+	containerPort := inst.Engine.ContainerPort()
 
-	env := map[string]string{
-		"MYSQL_ROOT_PASSWORD": DefaultDBRootPassword,
+	ports := []string{fmt.Sprintf("%d:%d", inst.HostPort(), containerPort)}
+	if std := inst.Engine.StandardPort(); addStandardPort && inst.HostPort() != std {
+		ports = append(ports, fmt.Sprintf("%d:%d", std, containerPort))
 	}
 
-	// Add memory configuration if specified
-	if svcCfg.Memory != "" {
-		env["MYSQL_INNODB_BUFFER_POOL_SIZE"] = svcCfg.Memory
-	}
-
-	ports := []string{fmt.Sprintf("%d:3306", port)}
-	if addStandardPort && port != StandardDBPort {
-		ports = append(ports, fmt.Sprintf("%d:3306", StandardDBPort))
-	}
-
-	volumes := []string{
-		fmt.Sprintf("mysql%s_data:/var/lib/mysql", strings.ReplaceAll(version, ".", "")),
-	}
-
-	// Mount custom MySQL config if it exists
-	customCnf := filepath.Join(g.platform.MageBoxDir(), "docker", "mysql-custom.cnf")
-	if _, err := os.Stat(customCnf); err == nil {
-		volumes = append(volumes, customCnf+":/etc/mysql/conf.d/custom.cnf:ro")
+	volumes := []string{inst.VolumeName() + ":" + c.DataPath}
+	if c.CustomConfig != nil {
+		customCnf := filepath.Join(g.platform.MageBoxDir(), "docker", c.CustomConfig.File)
+		if _, err := os.Stat(customCnf); err == nil {
+			volumes = append(volumes, customCnf+":"+c.CustomConfig.Target+":ro")
+		}
 	}
 
 	return ComposeService{
-		ContainerName: fmt.Sprintf("magebox-mysql-%s", version),
-		Image:         fmt.Sprintf("mysql:%s", version),
+		ContainerName: inst.ContainerName(),
+		Image:         c.Image,
 		Ports:         ports,
-		Environment:   env,
+		Environment:   c.Env,
 		Volumes:       volumes,
 		Networks:      []string{"magebox"},
 		Restart:       "unless-stopped",
+		Command:       c.Command,
 		HealthCheck: &HealthCheck{
-			Test:     []string{"CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p" + DefaultDBRootPassword},
-			Interval: "10s",
-			Timeout:  "5s",
-			Retries:  5,
-		},
-	}
-}
-
-// getMariaDBService returns a MariaDB service configuration
-func (g *ComposeGenerator) getMariaDBService(svcCfg *config.ServiceConfig, addStandardPort bool) ComposeService {
-	version := svcCfg.Version
-	port := g.getMariaDBPort(version)
-
-	env := map[string]string{
-		"MYSQL_ROOT_PASSWORD": DefaultDBRootPassword,
-	}
-
-	// Add memory configuration if specified
-	if svcCfg.Memory != "" {
-		env["MARIADB_INNODB_BUFFER_POOL_SIZE"] = svcCfg.Memory
-	}
-
-	ports := []string{fmt.Sprintf("%d:3306", port)}
-	if addStandardPort && port != StandardDBPort {
-		ports = append(ports, fmt.Sprintf("%d:3306", StandardDBPort))
-	}
-
-	volumes := []string{
-		fmt.Sprintf("mariadb%s_data:/var/lib/mysql", strings.ReplaceAll(version, ".", "")),
-	}
-
-	// Mount custom MariaDB config if it exists
-	customCnf := filepath.Join(g.platform.MageBoxDir(), "docker", "mariadb-custom.cnf")
-	if _, err := os.Stat(customCnf); err == nil {
-		volumes = append(volumes, customCnf+":/etc/mysql/conf.d/custom.cnf:ro")
-	}
-
-	return ComposeService{
-		ContainerName: fmt.Sprintf("magebox-mariadb-%s", version),
-		Image:         fmt.Sprintf("mariadb:%s", version),
-		Ports:         ports,
-		Environment:   env,
-		Volumes:       volumes,
-		Networks:      []string{"magebox"},
-		Restart:       "unless-stopped",
-		HealthCheck: &HealthCheck{
-			Test:     []string{"CMD", "healthcheck.sh", "--connect", "--innodb_initialized"},
+			Test:     c.HealthCheck,
 			Interval: "10s",
 			Timeout:  "5s",
 			Retries:  5,
@@ -822,34 +802,6 @@ func (g *ComposeGenerator) getVarnishService(svcCfg *config.ServiceConfig) Compo
 	}
 }
 
-// Port mapping functions to avoid conflicts
-func (g *ComposeGenerator) getMySQLPort(version string) int {
-	ports := map[string]int{
-		"5.7": 33057,
-		"8.0": 33080,
-		"8.4": 33084,
-	}
-	if port, ok := ports[version]; ok {
-		return port
-	}
-	return 33080 // default
-}
-
-func (g *ComposeGenerator) getMariaDBPort(version string) int {
-	ports := map[string]int{
-		"10.4":  33104,
-		"10.5":  33105,
-		"10.6":  33106,
-		"10.11": 33111,
-		"11.0":  33110,
-		"11.4":  33114,
-	}
-	if port, ok := ports[version]; ok {
-		return port
-	}
-	return 33106 // default
-}
-
 // GetOpenSearchPort returns the fixed host port for the single shared OpenSearch
 // container. All projects that use OpenSearch share this container and port.
 func GetOpenSearchPort() int {
@@ -1064,21 +1016,6 @@ func (c *DockerController) ExecSilent(serviceName string, command ...string) err
 	return cmd.Run()
 }
 
-// CreateDatabase creates a database in the MySQL/MariaDB service
-func (c *DockerController) CreateDatabase(serviceName, dbName, clientBin string) error {
-	cmd := buildComposeCmd(c.composeFile, "exec", "-T", serviceName,
-		clientBin, "-uroot", "-p"+DefaultDBRootPassword, "-e", fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", dbName))
-	return cmd.Run()
-}
-
-// DatabaseExists checks if a database exists
-func (c *DockerController) DatabaseExists(serviceName, dbName, clientBin string) bool {
-	cmd := buildComposeCmd(c.composeFile, "exec", "-T", serviceName,
-		clientBin, "-uroot", "-p"+DefaultDBRootPassword, "-e", fmt.Sprintf("SHOW DATABASES LIKE '%s'", dbName))
-	output, err := cmd.Output()
-	return err == nil && strings.Contains(string(output), dbName)
-}
-
 // GenerateDefaultServices generates a default docker-compose.yml with common services
 // This is used during bootstrap when no projects exist yet
 func (g *ComposeGenerator) GenerateDefaultServices(globalCfg *config.GlobalConfig) error {
@@ -1095,24 +1032,19 @@ func (g *ComposeGenerator) GenerateDefaultServices(globalCfg *config.GlobalConfi
 		Volumes: make(map[string]ComposeVolume),
 	}
 
-	// Add default MySQL 8.0 (also exposed on standard port 3306)
-	if globalCfg.DefaultServices.MySQL != "" {
-		version := globalCfg.DefaultServices.MySQL
-		serviceName := fmt.Sprintf("mysql%s", strings.ReplaceAll(version, ".", ""))
-		svcCfg := &config.ServiceConfig{
-			Enabled: true,
-			Version: version,
+	// Add the default MySQL (8.0 unless configured), also on port 3306, and
+	// the default PostgreSQL when one is configured, also on port 5432
+	defaults := defaultDatabaseVersions(globalCfg)
+	for _, name := range []string{"mysql", "postgres"} {
+		if defaults[name] == "" {
+			continue
 		}
-		compose.Services[serviceName] = g.getMySQLService(svcCfg, true)
-		compose.Volumes[fmt.Sprintf("mysql%s_data", strings.ReplaceAll(version, ".", ""))] = ComposeVolume{}
-	} else {
-		// Default to MySQL 8.0
-		svcCfg := &config.ServiceConfig{
-			Enabled: true,
-			Version: "8.0",
+		inst, err := database.New(name, defaults[name])
+		if err != nil {
+			return fmt.Errorf("default_services.%s: %w", name, err)
 		}
-		compose.Services["mysql80"] = g.getMySQLService(svcCfg, true)
-		compose.Volumes["mysql80_data"] = ComposeVolume{}
+		compose.Services[inst.ServiceName()] = g.getDatabaseService(inst, "", true)
+		compose.Volumes[inst.VolumeName()] = ComposeVolume{}
 	}
 
 	// Add cache service (Valkey or Redis) only if configured

@@ -256,11 +256,11 @@ func (l *Loader) merge(main, local *Config) *Config {
 func (l *Loader) mergeServices(main, local Services) Services {
 	result := main
 
-	if local.MySQL != nil {
-		result.MySQL = local.MySQL
-	}
-	if local.MariaDB != nil {
-		result.MariaDB = local.MariaDB
+	// A local override that names a database engine replaces the project's
+	// choice of engine, so switching from MySQL to MariaDB locally does not
+	// need "mysql: false" as well.
+	if local.MySQL != nil || local.MariaDB != nil || local.Postgres != nil {
+		result.MySQL, result.MariaDB, result.Postgres = local.MySQL, local.MariaDB, local.Postgres
 	}
 	if local.Redis != nil {
 		result.Redis = local.Redis

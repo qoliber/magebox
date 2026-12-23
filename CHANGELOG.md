@@ -9,12 +9,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`magebox worktree create/list/remove`** - One command creates a git worktree in `.claude/worktrees/<name>` and sets it up as a fully isolated project. MageBox writes its own domains and database name, copies dependencies from the main project once as copy-on-write clones, and runs `composer install` when `vendor/` does not match the worktree's `composer.lock`. It copies `env.php` with its own database name, cache prefix, search index prefix, RabbitMQ virtual host and the base URLs of the worktree hosts, per store or website scope, with media and static URLs derived from them. It copies the main project's database unchanged, because `env.php` takes precedence over it. `--strip` copies tables such as orders, quotes and logs without data, which makes copying a large database much faster. A failed copy is dropped and redone on the next run, and Ctrl-C stops the copy inside the database container too. It then runs `setup:upgrade`, `app:config:import` and the search reindex when they are needed. `remove` stops the worktree project and drops its database, search indexes and RabbitMQ virtual host. Every step checks the current state first, so running `create` again repairs a partially set-up worktree.
+- **`magebox worktree create/list/remove`** - One command creates a git worktree in `.claude/worktrees/<name>` and sets it up as a fully isolated project. MageBox writes its own domains and database name, copies the files git ignores from the main project (`vendor/`, `node_modules/`, media, and Magento's base files such as `bin/magento`) as copy-on-write clones, and runs `composer install` when `vendor/` does not match the worktree's `composer.lock`. It copies `env.php` with its own database name, cache prefix, search index prefix, RabbitMQ virtual host and the base URLs of the worktree hosts, per store or website scope, with media and static URLs derived from them. It copies the main project's database unchanged, because `env.php` takes precedence over it. `--strip` copies tables such as orders, quotes and logs without data, which makes copying a large database much faster. A failed copy is dropped and redone on the next run, and Ctrl-C stops the copy inside the database container too. It then runs `setup:upgrade`, `app:config:import` and the search reindex when they are needed. `--link-media` links `pub/media` to the main project instead of copying it. `remove` stops the worktree project and drops its database, search indexes and RabbitMQ virtual host. Every step checks the current state first, so running `create` again repairs a partially set-up worktree.
 - **`database_name` Config Option** - Sets the project's database instead of deriving it from `name`. Worktrees use it to get their own database.
 
 ### Changed
 
 - **`magebox open <worktree>` Sets Up the Whole Worktree** - Previously it only wrote `.magebox.local.yaml`, which left a worktree without dependencies, with an empty database and with a search index prefix shared with other projects. It now checks and repairs the worktree's setup before opening it. The slower Magento checks only run when the code or configuration changed since they last passed.
+## [2.4.1] - 2026-12-20
+
+### Added
+
+- **`/pr` Workflow and Pull Request Template** - `.claude/commands/pr.md` takes a contributor's AI assistant from branch to green CI the same way every time: scope check against the project's vision, self-healing check, tests against the real environment but never the developer's own MageBox, proof that a fix's test fails without the fix, lint, docs and a review of the diff. `.github/pull_request_template.md` gives every pull request the same structure. ([#176](https://github.com/qoliber/magebox/pull/176, [#112](https://github.com/qoliber/magebox/issues/112))
+
+### Fixed
+
+- **PHP-FPM Masters Repair Themselves** - Four failures left every site on a PHP version returning 502 when MageBox runs PHP-FPM itself (macOS, Fedora, Arch, and isolated projects everywhere). `magebox start` now checks that the project's socket accepts connections after starting or reloading PHP-FPM, restarts the master once when it does not, and otherwise reports the end of the PHP-FPM error log. ([#176](https://github.com/qoliber/magebox/pull/176))
+- **Stale PID File After a Reboot** - MageBox trusted the PID file. When its PID had been reused after a reboot, MageBox skipped starting PHP-FPM, sent the reload or stop signal to an unrelated process, and reported success. Masters are now recognized by their process title, and a master whose PID file was lost is found. ([#176](https://github.com/qoliber/magebox/pull/176))
+- **"Too Many Open Files" With Many Projects** - PHP-FPM masters inherited the terminal's soft limit of 1024 open files, which about 60 projects on one PHP version exceed, and the master died. They now start with the hard limit, up to 65536. ([#176](https://github.com/qoliber/magebox/pull/176))
+- **Isolated Projects Unreachable After the Shared Master Started** - Starting the shared PHP-FPM master removed the sockets of running isolated masters for the same PHP version. ([#176](https://github.com/qoliber/magebox/pull/176))
+- **PHP-FPM Restart Could Lose Its Socket** - A restart started the new master before the old one had exited; the old master then removed the new one's socket and PID file on exit. Stopping now waits for the master to exit. ([#176](https://github.com/qoliber/magebox/pull/176))
+
+## [2.4.0] - 2026-12-20
+
+### Added
+
+- **PostgreSQL for Laravel Projects** - `services: postgres: "18"` runs PostgreSQL 15 to 19 (default 18) in Docker, like MySQL and MariaDB: one shared container per version (`magebox-postgres-18`), the data in a volume, user `root` with password `magebox`, and port 54300 plus the major version (54318 for PostgreSQL 18). `magebox start` starts it and creates the project database. All `magebox db` commands work through `psql` and `pg_dump`. `default_services.postgres` in the global config makes `magebox init --type laravel` choose PostgreSQL and publishes that version on 5432. phpMyAdmin does not support PostgreSQL, so `magebox phpmyadmin` prints the connection details instead. PostgreSQL is available only for `type: laravel`. Thanks to John O'Rourke for the proposal. ([#175](https://github.com/qoliber/magebox/pull/175), [#146](https://github.com/qoliber/magebox/issues/146))
+- **PHP Database Drivers Install Themselves** - `magebox start` installs `pdo_pgsql` for a PostgreSQL project's PHP version, and `pdo_sqlite` for a Laravel project whose `.env` sets `DB_CONNECTION=sqlite`, when the extension is missing. Without root, passwordless sudo or a terminal to ask for the password, it prints the install command instead. ([#175](https://github.com/qoliber/magebox/pull/175))
+
+### Changed
+
+- **Stricter Database Configuration** - Two database engines in one project, such as `mysql` and `mariadb`, are now rejected when the configuration loads. Previously MageBox silently used MySQL and ignored the other. A malformed version, such as `mysql: true`, is rejected too. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **Database Versions Outside the List Get Their Own Port** - Ports now follow one formula: 33000 + major × 10 + minor for MySQL and MariaDB. Every existing port is unchanged. A version MageBox does not list, such as MariaDB 11.8 or 12.x or MySQL 9.x, now gets its own port instead of colliding with another version's. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **Local Database Override Replaces the Engine** - A database engine set in `.magebox.local.yaml` now replaces the project's engine, so switching from MySQL to MariaDB locally no longer needs `mysql: false`. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox logs db`** - `magebox logs mysql` is now `magebox logs db` and shows the project's database, whatever its engine. `mysql` remains as an alias. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox config --json` Includes Database Credentials** - The database endpoint now has `user` and `password`. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **Database Collation** - The database `magebox start` creates on MySQL and MariaDB now uses `utf8mb4_unicode_ci`, the same as `magebox db create`. ([#175](https://github.com/qoliber/magebox/pull/175))
+
+### Fixed
+
+- **`magebox check` Database Check** - It used the wrong port for MariaDB and MySQL 5.7, looked for the project name (`my-store`) instead of the database name (`my_store`), and skipped MariaDB projects entirely. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox status` Shows MariaDB** - The database line was missing for MariaDB projects. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox expose` on MariaDB 11** - It ran `mysql`, which MariaDB 11 images no longer include. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **Database Creation on a Container's First Start** - `magebox start` could fail to create the database while a newly created database container was still initializing. It now waits until the server accepts connections. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox new --quick` Database Port** - Quick mode always wrote port 33080, whatever database version was chosen. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **`magebox init` Writes One Database Engine** - With `mariadb` in `default_services`, `init` wrote both `mysql` and `mariadb`. ([#175](https://github.com/qoliber/magebox/pull/175))
+- **PHP Extension Installs** - `magebox php ext install` ran `sudo` even as root, where sudo may not exist. It hid the error when the package manager printed nothing, and failed with "Unable to locate package" on stale apt lists instead of refreshing them. ([#175](https://github.com/qoliber/magebox/pull/175))
+
+## [2.3.1] - 2026-12-19
+
+### Added
+
+- **MageOS 3.0.0 and MageOS 2.3.0** - Added to the version registry. Both were released upstream on 2026-05-20 but were missed, so `magebox new` did not offer them. ([#173](https://github.com/qoliber/magebox/pull/173), [#157](https://github.com/qoliber/magebox/issues/157))
+
+### Fixed
+
+- **Version Registry Updates No Longer Skip Releases** - The weekly auto-update workflow added only the newest missing Magento and MageOS release. An older release it skipped once a newer one existed was never added. It now adds every missing release. It also reads each MageOS release's base Magento version and supported PHP versions from the package metadata on repo.mage-os.org, instead of guessing them from neighbouring releases. ([#174](https://github.com/qoliber/magebox/pull/174))
+
+## [2.3.0] - 2026-12-18
+
+### Added
+
+- **WordPress Project Type** - `type: wordpress`, and `magebox init --type wordpress`, run a WordPress site with the same native PHP-FPM, nginx, SSL and Docker services as a Magento project. A classic installation, with `wp-load.php` in the project directory, is served from the project directory itself. A Bedrock project is served from its `web/` directory. The new WordPress vhost supports pretty permalinks and lets WordPress generate `robots.txt`. It accepts uploads up to 64 MB to match the PHP-FPM limits, where nginx's default refused media uploads over 1 MB, and never runs PHP from `wp-content/uploads` or Bedrock's `app/uploads`. `init` leaves OpenSearch and RabbitMQ out of a WordPress configuration. See the new [WordPress Support](https://magebox.dev/guide/wordpress) guide. Thanks to John O'Rourke for the proposal. ([#172](https://github.com/qoliber/magebox/pull/172), [#147](https://github.com/qoliber/magebox/issues/147))
+
+### Changed
+
+- **Unknown Project Types Are Rejected** - A `type` that MageBox does not know, such as a misspelled `Laravel`, was accepted without a warning and served with the Magento vhost. `magebox start` and the other commands that load the project configuration now refuse it and list the supported types: `magento`, `laravel` and `wordpress`. `magebox init --type` checks the value before asking any questions. ([#172](https://github.com/qoliber/magebox/pull/172))
+
+### Fixed
+
+- **`make lint` Installs golangci-lint v2** - When golangci-lint was missing, `make lint` installed v1, which refuses the repository's v2 configuration. ([#172](https://github.com/qoliber/magebox/pull/172))
+
+## [2.2.4] - 2026-12-15
+
+### Added
+
+- **MageOS 4.2.0** - Added to the version registry. MageOS 4.2.0 is now the default MageOS version offered by `magebox new`.
+
+## [2.2.3] - 2026-12-15
+
+### Added
+
+- **MageOS 4.1.0 and MageOS 3.1.0** - Added to the version registry. MageOS 4.1.0 is now the default MageOS version offered by `magebox new`.
 
 ## [2.2.2] - 2026-11-16
 

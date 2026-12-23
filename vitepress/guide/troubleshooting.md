@@ -235,17 +235,20 @@ magebox ssl generate
 
 ### 502 Bad Gateway
 
-**Solution:**
+nginx cannot reach the project's PHP-FPM socket. Run `magebox start` in the project: it repairs the usual causes itself.
 
-1. Check PHP-FPM is running
-2. Check socket exists:
-   ```bash
-   ls -la /tmp/magebox/*.sock
-   ```
-3. Restart services:
-   ```bash
-   magebox stop && magebox start
-   ```
+When MageBox runs PHP-FPM itself (macOS, Fedora, Arch, and isolated projects everywhere), `magebox start`:
+
+- reloads or starts the PHP version's master, then checks that the project's socket in `~/.magebox/run/` accepts connections, and restarts the master once when it does not
+- recognizes the master by its process, not by the PID file alone, so a PID file left from before a reboot no longer hides a stopped master
+- frees a socket path another process still holds, which would otherwise stop php-fpm from starting any pool of that version
+- starts masters with up to 65536 open files, so a PHP version with many projects does not run out ("Too many open files")
+
+When the socket still does not answer, `magebox start` reports it with the end of the PHP-FPM error log. Read the whole log with:
+
+```bash
+magebox logs php
+```
 
 ## DNS Issues
 

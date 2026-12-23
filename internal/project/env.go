@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"text/template"
 
 	"qoliber/magebox/internal/config"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/lib"
 )
 
@@ -140,39 +142,14 @@ func (g *envGenerator) getMageMode() string {
 	return "developer"
 }
 
-// getDatabasePort returns the appropriate database port based on service config
-// Port mappings must match internal/docker/compose.go
+// getDatabasePort returns the host port of the project's database
 func (g *envGenerator) getDatabasePort() string {
-	if g.config.Services.HasMySQL() {
-		version := g.config.Services.MySQL.Version
-		mysqlPorts := map[string]string{
-			"5.7": "33057",
-			"8.0": "33080",
-			"8.4": "33084",
-		}
-		if port, ok := mysqlPorts[version]; ok {
-			return port
-		}
-		return "33080" // Default MySQL 8.0 port
+	if db, err := g.config.Services.Database(); err == nil && db != nil {
+		return strconv.Itoa(db.HostPort())
 	}
-
-	if g.config.Services.HasMariaDB() {
-		version := g.config.Services.MariaDB.Version
-		mariadbPorts := map[string]string{
-			"10.4":  "33104",
-			"10.5":  "33105",
-			"10.6":  "33106",
-			"10.11": "33111",
-			"11.0":  "33110",
-			"11.4":  "33114",
-		}
-		if port, ok := mariadbPorts[version]; ok {
-			return port
-		}
-		return "33106" // Default MariaDB port
-	}
-
-	return "33080" // Default fallback
+	// No database configured: MageBox's default, MySQL 8.0
+	fallback, _ := database.New("mysql", "")
+	return strconv.Itoa(fallback.HostPort())
 }
 
 // renderTemplate renders the env.php template with the given data

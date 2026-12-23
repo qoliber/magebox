@@ -23,6 +23,9 @@ var vhostTemplateEmbed string
 //go:embed templates/vhost-laravel.conf.tmpl
 var vhostLaravelTemplateEmbed string
 
+//go:embed templates/vhost-wordpress.conf.tmpl
+var vhostWordPressTemplateEmbed string
+
 //go:embed templates/proxy.conf.tmpl
 var proxyTemplateEmbed string
 
@@ -33,6 +36,7 @@ func init() {
 	// Register embedded templates as fallbacks
 	lib.RegisterFallbackTemplate(lib.TemplateNginx, "vhost.conf.tmpl", vhostTemplateEmbed)
 	lib.RegisterFallbackTemplate(lib.TemplateNginx, "vhost-laravel.conf.tmpl", vhostLaravelTemplateEmbed)
+	lib.RegisterFallbackTemplate(lib.TemplateNginx, "vhost-wordpress.conf.tmpl", vhostWordPressTemplateEmbed)
 	lib.RegisterFallbackTemplate(lib.TemplateNginx, "proxy.conf.tmpl", proxyTemplateEmbed)
 	lib.RegisterFallbackTemplate(lib.TemplateNginx, "upstream.conf.tmpl", upstreamTemplateEmbed)
 }
@@ -60,7 +64,7 @@ type VhostGenerator struct {
 type VhostConfig struct {
 	ProjectName    string
 	ProjectPath    string // Absolute path to project root (for config file references)
-	ProjectType    string // Project type: "magento" or "laravel"
+	ProjectType    string // Project type: "magento", "laravel" or "wordpress"
 	Domain         string
 	DocumentRoot   string
 	PHPVersion     string
@@ -234,10 +238,14 @@ func (g *VhostGenerator) getPHPSocketPath(projectName, phpVersion string) string
 
 // getVhostTemplateName returns the vhost template filename based on project type
 func getVhostTemplateName(projectType string) string {
-	if projectType == config.ProjectTypeLaravel {
+	switch projectType {
+	case config.ProjectTypeLaravel:
 		return "vhost-laravel.conf.tmpl"
+	case config.ProjectTypeWordPress:
+		return "vhost-wordpress.conf.tmpl"
+	default:
+		return "vhost.conf.tmpl"
 	}
-	return "vhost.conf.tmpl"
 }
 
 // renderVhost renders the vhost template

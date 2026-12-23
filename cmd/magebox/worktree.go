@@ -20,6 +20,7 @@ import (
 
 	"qoliber/magebox/internal/cli"
 	"qoliber/magebox/internal/config"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/docker"
 	"qoliber/magebox/internal/progress"
 	"qoliber/magebox/internal/project"
@@ -41,7 +42,8 @@ var worktreeCreateCmd = &cobra.Command{
 		"  - checks out [branch], or a branch named <name> (created from the current HEAD when it does not exist)\n" +
 		"  - derives .magebox.local.yaml: project name <name>.<worktree>, hosts with .<worktree> before the TLD,\n" +
 		"    database <database>_<worktree>\n" +
-		"  - clones vendor/, node_modules/, pub/media and auth.json from the main project (copy-on-write where supported)\n" +
+		"  - clones the git-ignored files from the main project, such as vendor/, node_modules/, pub/media and\n" +
+		"    bin/magento (copy-on-write where supported; --link-media links pub/media instead)\n" +
 		"  - runs composer install when vendor/ does not match the worktree's composer.lock\n" +
 		"  - copies app/etc/env.php with its own database name, cache id_prefix, search index prefix and the\n" +
 		"    base URLs of the worktree hosts (env.php takes precedence over the database)\n" +
@@ -77,6 +79,7 @@ var worktreeRemoveCmd = &cobra.Command{
 var (
 	worktreeNoOpen    bool
 	worktreeStrip     string
+	worktreeLinkMedia bool
 	worktreeForce     bool
 	worktreeRemoveYes bool
 )
@@ -84,6 +87,7 @@ var (
 func init() {
 	worktreeCreateCmd.Flags().BoolVar(&worktreeNoOpen, "no-open", false, "Do not open the shop in the browser")
 	worktreeCreateCmd.Flags().StringVar(&worktreeStrip, "strip", "", "Copy only the structure of these tables (patterns and @groups, comma-separated)")
+	worktreeCreateCmd.Flags().BoolVar(&worktreeLinkMedia, "link-media", false, "Link pub/media to the main project instead of copying it (changes are shared)")
 	worktreeRemoveCmd.Flags().BoolVarP(&worktreeForce, "force", "f", false, "Remove even when the worktree has uncommitted changes")
 	worktreeRemoveCmd.Flags().BoolVarP(&worktreeRemoveYes, "yes", "y", false, "Do not ask for confirmation")
 
@@ -104,6 +108,8 @@ type worktreeSetup struct {
 	Full bool
 	// Strip is the strip specification for a database copy made by this run.
 	Strip string
+	// LinkMedia links the main project's media instead of copying it.
+	LinkMedia bool
 }
 
 // worktreeContext resolves the main project from the current directory.
@@ -144,7 +150,7 @@ func runWorktreeCreate(cmd *cobra.Command, args []string) error {
 
 	s := &worktreeSetup{
 		Name: name, MainRoot: mainRoot, Path: worktree.Dir(mainRoot, name), MainCfg: mainCfg,
-		Full: true, Strip: worktreeStrip,
+		Full: true, Strip: worktreeStrip, LinkMedia: worktreeLinkMedia,
 	}
 
 	cli.PrintTitle("Creating worktree %s", name)
@@ -362,12 +368,17 @@ func ensureGitExcluded(mainRoot, dir, path, pattern string) {
 	_, _ = fmt.Fprintf(f, "\n# Added by magebox worktree\n%s\n", pattern)
 }
 
-// ensureDependencies clones git-ignored dependencies from the main project, but
-// only those the worktree does not have yet: once there, they belong to the
-// worktree (composer require, npm install) and are never refilled.
+// ensureDependencies clones git-ignored files from the main project, but only
+// those the worktree does not have yet: once there, they belong to the worktree
+// (composer require, npm install) and are never refilled.
 func (s *worktreeSetup) ensureDependencies(state *worktree.State) {
-	media := filepath.Join("pub", "media")
-	for _, rel := range worktree.DependencyPaths(s.MainRoot) {
+	paths, err := worktree.DependencyPaths(s.MainRoot, s.MainCfg.IsMagento())
+	if err != nil {
+		cli.PrintWarning("Could not copy files from the main project: %v", err)
+		return
+	}
+	others := 0
+	for _, rel := range paths {
 		dst := filepath.Join(s.Path, rel)
 		switch rel {
 		case "vendor":
@@ -376,9 +387,16 @@ func (s *worktreeSetup) ensureDependencies(state *worktree.State) {
 			if fileExists(filepath.Join(dst, "autoload.php")) {
 				continue
 			}
-		case media:
+		case worktree.MediaPath:
 			// pub/media holds tracked placeholders too: copy it once.
 			if state.MediaCopied {
+				if s.LinkMedia {
+					cli.PrintInfo("%s is already set up, --link-media has no effect", rel)
+				}
+				continue
+			}
+			if s.LinkMedia {
+				s.linkMedia(state)
 				continue
 			}
 		default:
@@ -393,13 +411,38 @@ func (s *worktreeSetup) ensureDependencies(state *worktree.State) {
 			cli.PrintWarning("Could not copy %s: %v", rel, err)
 			continue
 		}
-		if rel == media {
+		if rel == worktree.MediaPath {
 			state.MediaCopied = true
 		}
-		if copied > 0 {
+		if copied == 0 {
+			continue
+		}
+		if rel == "vendor" || rel == worktree.MediaPath || filepath.Base(rel) == "node_modules" {
 			cli.PrintSuccess("Copied %s (%s)", rel, time.Since(start).Round(time.Millisecond))
+		} else {
+			others++
 		}
 	}
+	if others > 0 {
+		cli.PrintSuccess("Copied %d other ignored files and directories", others)
+	}
+}
+
+// linkMedia links the main project's media into the worktree instead of
+// copying it.
+func (s *worktreeSetup) linkMedia(state *worktree.State) {
+	linked, err := worktree.MergeLink(filepath.Join(s.MainRoot, worktree.MediaPath), filepath.Join(s.Path, worktree.MediaPath))
+	for _, rel := range linked {
+		// An ignore pattern with a trailing slash does not match a link.
+		path := filepath.ToSlash(filepath.Join(worktree.MediaPath, rel))
+		ensureGitExcluded(s.MainRoot, s.Path, path, "/"+path)
+	}
+	if err != nil {
+		cli.PrintWarning("Could not link %s: %v", worktree.MediaPath, err)
+		return
+	}
+	state.MediaCopied = true
+	cli.PrintSuccess("Linked %s to the main project", worktree.MediaPath)
 }
 
 func fileExists(path string) bool {
@@ -533,21 +576,10 @@ func (s *worktreeSetup) ensureRabbitMQ(wtCfg *config.Config) {
 	}
 }
 
-// mysqlExec runs SQL in the project's database container and returns stdout.
-func mysqlExec(db *dbInfo, database, sql string) (string, error) {
-	args := []string{"exec", db.ContainerName, db.clientBin(), "-uroot", "-p" + docker.DefaultDBRootPassword, "-N", "-B"}
-	if database != "" {
-		args = append(args, database)
-	}
-	args = append(args, "-e", sql)
-	var stderr bytes.Buffer
-	c := exec.Command("docker", args...)
-	c.Stderr = &stderr
-	out, err := c.Output()
-	if err != nil {
-		return "", fmt.Errorf("%v: %s", err, filterPasswordWarning(stderr.String()))
-	}
-	return strings.TrimSpace(string(out)), nil
+// queryTrimmed runs SQL on db and returns its output without outer whitespace.
+func queryTrimmed(db *database.Instance, sql string) (string, error) {
+	out, err := db.Query("", sql)
+	return strings.TrimSpace(out), err
 }
 
 // filterPasswordWarning drops the client's "password on the command line" warning.
@@ -586,8 +618,12 @@ func (s *worktreeSetup) mainDatabaseNames(phpBin string) []string {
 // database is dropped and copied again. It returns false, without an error,
 // when the project has no database to copy.
 func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, stateDir, strip string) (bool, error) {
-	db, err := getDbInfo(wtCfg)
-	if err != nil {
+	db, err := wtCfg.Services.Database()
+	if err != nil || db == nil {
+		return false, err
+	}
+	if db.Engine.Family() != database.MySQLFamily {
+		cli.PrintInfo("Copying a %s database is not supported yet, the worktree starts with an empty one", db.Engine.DisplayName())
 		return false, nil
 	}
 	target := wtCfg.DatabaseName()
@@ -602,12 +638,12 @@ func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, 
 	marker := filepath.Join(stateDir, target+".copying")
 	if fileExists(marker) {
 		cli.PrintWarning("The previous copy into %s did not finish, dropping it", target)
-		if _, err := mysqlExec(db, "", fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", target)); err != nil {
+		if err := db.DropDatabase(target); err != nil {
 			return false, fmt.Errorf("dropping incomplete database %s: %w", target, err)
 		}
 	}
 
-	count, err := mysqlExec(db, "", fmt.Sprintf(
+	count, err := queryTrimmed(db, fmt.Sprintf(
 		"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = %s", sqlString(target)))
 	if err != nil {
 		return false, fmt.Errorf("inspecting database %s: %w", target, err)
@@ -627,7 +663,7 @@ func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, 
 		return false, err
 	}
 	if err := copyDatabase(db, source, target, strip); err != nil {
-		if _, dropErr := mysqlExec(db, "", fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", target)); dropErr == nil {
+		if dropErr := db.DropDatabase(target); dropErr == nil {
 			_ = os.Remove(marker)
 		}
 		if errors.Is(err, errCopyInterrupted) {
@@ -642,18 +678,31 @@ func (s *worktreeSetup) ensureDatabaseCopy(phpBin string, wtCfg *config.Config, 
 // errCopyInterrupted is returned when the user interrupts a database copy.
 var errCopyInterrupted = errors.New("database copy interrupted; the incomplete copy was removed")
 
-// dumpBaseArgs are the mysqldump options for a consistent copy without locks.
-var dumpBaseArgs = []string{"--single-transaction", "--quick", "--no-tablespaces"}
+// dumpArgs returns the command for a consistent dump of source with extra
+// options, limited to tables when any are given.
+func dumpArgs(db *database.Instance, source string, options, tables []string) []string {
+	base := db.Engine.DumpArgs(db.Version, source, true)
+	last := len(base) - 1 // the database name
+	args := append(append([]string{}, base[:last]...), options...)
+	return append(append(args, base[last]), tables...)
+}
 
 // copyDatabase copies source into target inside the database container. Tables
 // matching strip are copied without their data. On Ctrl-C it stops the copy,
 // also inside the container, and returns errCopyInterrupted.
-func copyDatabase(db *dbInfo, source, target, strip string) error {
+func copyDatabase(db *database.Instance, source, target, strip string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if _, err := mysqlExec(db, "", fmt.Sprintf(
-		"CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci", target)); err != nil {
+	// The dump runs with --force, which hides that the database is missing.
+	exists, err := db.DatabaseExists(source)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("database %s does not exist in %s", source, db.ContainerName())
+	}
+	if _, err := db.CreateDatabase(target); err != nil {
 		return err
 	}
 
@@ -663,7 +712,7 @@ func copyDatabase(db *dbInfo, source, target, strip string) error {
 		if err != nil {
 			return err
 		}
-		out, err := mysqlExec(db, "", fmt.Sprintf(
+		out, err := queryTrimmed(db, fmt.Sprintf(
 			"SELECT table_name FROM information_schema.tables WHERE table_schema = %s AND table_type = 'BASE TABLE'",
 			sqlString(source)))
 		if err != nil {
@@ -679,19 +728,18 @@ func copyDatabase(db *dbInfo, source, target, strip string) error {
 	}
 	start := time.Now()
 
-	args := append(append([]string{}, dumpBaseArgs...), "--routines", "--triggers",
+	options := []string{"--quick", "--routines", "--triggers",
 		// Skip tables that cannot be dumped (e.g. orphaned in the data dictionary)
 		// instead of aborting the whole copy; they are reported below.
-		"--force")
+		"--force"}
 	for _, t := range stripped {
-		args = append(args, "--ignore-table="+source+"."+t)
+		options = append(options, "--ignore-table="+source+"."+t)
 	}
-	if err := pipeDump(ctx, db, append(args, source), target, "Copying"); err != nil {
+	if err := pipeDump(ctx, db, dumpArgs(db, source, options, nil), target, "Copying"); err != nil {
 		return interrupted(ctx, db, source, target, err)
 	}
 	if len(stripped) > 0 {
-		args := append(append([]string{}, dumpBaseArgs...), "--no-data", source)
-		if err := pipeDump(ctx, db, append(args, stripped...), target, "Structure"); err != nil {
+		if err := pipeDump(ctx, db, dumpArgs(db, source, []string{"--no-data"}, stripped), target, "Structure"); err != nil {
 			return interrupted(ctx, db, source, target, err)
 		}
 	}
@@ -702,7 +750,7 @@ func copyDatabase(db *dbInfo, source, target, strip string) error {
 // interrupted turns err into errCopyInterrupted when the user interrupted the
 // copy, after ending the dump and import inside the container: stopping the
 // local docker exec processes does not stop those.
-func interrupted(ctx context.Context, db *dbInfo, source, target string, err error) error {
+func interrupted(ctx context.Context, db *database.Instance, source, target string, err error) error {
 	if ctx.Err() == nil {
 		return err
 	}
@@ -710,23 +758,22 @@ func interrupted(ctx context.Context, db *dbInfo, source, target string, err err
 	cli.PrintWarning("Interrupted, stopping the copy...")
 	// docker exec connects over the container's socket (host "localhost");
 	// PHP connects over TCP, so the main project's connections are spared.
-	ids, qErr := mysqlExec(db, "", fmt.Sprintf(
+	ids, qErr := queryTrimmed(db, fmt.Sprintf(
 		"SELECT id FROM information_schema.processlist WHERE id <> CONNECTION_ID() AND host = 'localhost' AND db IN (%s, %s)",
 		sqlString(source), sqlString(target)))
 	if qErr == nil {
 		for _, id := range strings.Fields(ids) {
-			_, _ = mysqlExec(db, "", "KILL "+id)
+			_, _ = queryTrimmed(db, "KILL "+id)
 		}
 	}
 	return errCopyInterrupted
 }
 
-// pipeDump streams `mysqldump dumpArgs` into the target database inside the
+// pipeDump streams the output of the dump command into the target database inside the
 // database container, showing progress.
-func pipeDump(ctx context.Context, db *dbInfo, dumpArgs []string, target, label string) error {
-	pw := "-p" + docker.DefaultDBRootPassword
-	dump := exec.CommandContext(ctx, "docker", append([]string{"exec", db.ContainerName, db.dumpBin(), "-uroot", pw}, dumpArgs...)...)
-	restore := exec.CommandContext(ctx, "docker", "exec", "-i", db.ContainerName, db.clientBin(), "-uroot", pw, target)
+func pipeDump(ctx context.Context, db *database.Instance, dumpCmd []string, target, label string) error {
+	dump := exec.CommandContext(ctx, "docker", db.Exec(false, false, dumpCmd...).Args[1:]...)
+	restore := exec.CommandContext(ctx, "docker", db.ImportCmd(target).Args[1:]...)
 	// Keep Ctrl-C from the terminal away from docker: copyDatabase handles it.
 	dump.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	restore.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -955,8 +1002,8 @@ func runWorktreeRemove(cmd *cobra.Command, args []string) error {
 			cli.PrintSuccess("Project %s stopped", wtCfg.Name)
 		}
 
-		if db, err := getDbInfo(wtCfg); err == nil {
-			if _, err := mysqlExec(db, "", fmt.Sprintf("DROP DATABASE IF EXISTS `%s`", dbName)); err != nil {
+		if db, err := wtCfg.Services.Database(); err == nil && db != nil {
+			if err := db.DropDatabase(dbName); err != nil {
 				cli.PrintWarning("Dropping database %s: %v", dbName, err)
 			} else {
 				cli.PrintSuccess("Database %s dropped", dbName)

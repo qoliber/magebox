@@ -3,11 +3,14 @@ package project
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"qoliber/magebox/internal/blackfire"
 	"qoliber/magebox/internal/config"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/dns"
 	"qoliber/magebox/internal/docker"
 	"qoliber/magebox/internal/nginx"
@@ -86,6 +89,14 @@ func (m *Manager) Start(projectPath string) (*StartResult, error) {
 		}
 	}
 
+	// Install the PHP extension the project's database needs, before PHP-FPM
+	// is started or reloaded below so it loads
+	if msg, err := m.ensurePHPDatabaseExtension(projectPath, cfg); err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("PHP extension: %v", err))
+	} else if msg != "" {
+		result.Warnings = append(result.Warnings, msg)
+	}
+
 	// Generate SSL certificates
 	if err := m.generateSSLCerts(cfg); err != nil {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("SSL: %v", err))
@@ -147,18 +158,11 @@ func (m *Manager) Start(projectPath string) (*StartResult, error) {
 			}
 		}
 
-		// Start or reload shared PHP-FPM to pick up new pool configuration
+		// Start or reload shared PHP-FPM to pick up the new pool, and check
+		// that the project's socket answers, restarting the master if not
 		fpmController := php.NewFPMController(m.platform, cfg.PHP)
-		if fpmController.IsRunning() {
-			// Reload to pick up new pool
-			if err := fpmController.Reload(); err != nil {
-				result.Errors = append(result.Errors, fmt.Errorf("PHP-FPM reload: %w", err))
-			}
-		} else {
-			// Start PHP-FPM
-			if err := fpmController.Start(); err != nil {
-				result.Errors = append(result.Errors, fmt.Errorf("PHP-FPM: %w", err))
-			}
+		if err := fpmController.EnsureServing(m.poolGenerator.GetSocketPath(cfg.Name, cfg.PHP)); err != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("PHP-FPM: %w", err))
 		}
 	}
 
@@ -310,12 +314,10 @@ func (m *Manager) Status(projectPath string) (*ProjectStatus, error) {
 	// Check Docker services (skip actual check in test mode)
 	if !testmode.SkipDocker() {
 		dockerController := docker.NewDockerController(m.composeGen.ComposeFilePath())
-		if cfg.Services.HasMySQL() {
-			// Service name in docker-compose removes dots from version (e.g., mysql80)
-			serviceName := fmt.Sprintf("mysql%s", strings.ReplaceAll(cfg.Services.MySQL.Version, ".", ""))
-			status.Services["mysql"] = ServiceStatus{
-				Name:      fmt.Sprintf("MySQL %s", cfg.Services.MySQL.Version),
-				IsRunning: dockerController.IsServiceRunning(serviceName),
+		if db, _ := cfg.Services.Database(); db != nil {
+			status.Services[db.Engine.Name()] = ServiceStatus{
+				Name:      db.Label(),
+				IsRunning: dockerController.IsServiceRunning(db.ServiceName()),
 			}
 		}
 		if cfg.Services.HasCacheService() {
@@ -341,9 +343,9 @@ func (m *Manager) Status(projectPath string) (*ProjectStatus, error) {
 		}
 	} else {
 		// In test mode, report Docker services as "test mode"
-		if cfg.Services.HasMySQL() {
-			status.Services["mysql"] = ServiceStatus{
-				Name:      fmt.Sprintf("MySQL %s (test mode)", cfg.Services.MySQL.Version),
+		if db, _ := cfg.Services.Database(); db != nil {
+			status.Services[db.Engine.Name()] = ServiceStatus{
+				Name:      db.Label() + " (test mode)",
 				IsRunning: false,
 			}
 		}
@@ -452,11 +454,8 @@ func (m *Manager) startDockerServices(cfg *config.Config) error {
 // belong to this project, matching the naming used in the global compose file.
 func projectComposeServiceNames(cfg *config.Config) []string {
 	var names []string
-	if cfg.Services.HasMySQL() {
-		names = append(names, fmt.Sprintf("mysql%s", strings.ReplaceAll(cfg.Services.MySQL.Version, ".", "")))
-	}
-	if cfg.Services.HasMariaDB() {
-		names = append(names, fmt.Sprintf("mariadb%s", strings.ReplaceAll(cfg.Services.MariaDB.Version, ".", "")))
+	if db, _ := cfg.Services.Database(); db != nil {
+		names = append(names, db.ServiceName())
 	}
 	if cfg.Services.HasCacheService() {
 		names = append(names, cfg.Services.GetCacheServiceName())
@@ -511,6 +510,102 @@ func (m *Manager) collectAllProjectConfigs(currentCfg *config.Config) []*config.
 	return configs
 }
 
+// databaseReadyTimeout bounds the wait for a database server on start. A first
+// start of MySQL initializes its data directory, which can take a minute.
+const databaseReadyTimeout = 2 * time.Minute
+
+// phpDatabaseExtension names a PHP extension a project's database needs: the
+// PDO driver PHP loads, the reason it is needed and the extension to install.
+type phpDatabaseExtension struct {
+	module  string // as listed by php -m, e.g. pdo_pgsql
+	reason  string // what needs it, for messages
+	install string // name for php.ExtensionManager, e.g. pgsql
+}
+
+// requiredDatabaseExtension returns the PDO driver the project's database
+// needs, or nil when PHP needs nothing extra. PostgreSQL needs pdo_pgsql. A
+// Laravel project whose .env sets DB_CONNECTION=sqlite needs pdo_sqlite, which
+// some distributions package apart from PHP itself. MySQL and MariaDB need
+// pdo_mysql, which MageBox installs with PHP.
+func requiredDatabaseExtension(projectPath string, cfg *config.Config) *phpDatabaseExtension {
+	if db, err := cfg.Services.Database(); err == nil && db != nil && db.Engine.Family() == database.PostgresFamily {
+		return &phpDatabaseExtension{module: "pdo_pgsql", reason: "PostgreSQL", install: "pgsql"}
+	}
+	if cfg.GetType() == config.ProjectTypeLaravel && envValue(filepath.Join(projectPath, ".env"), "DB_CONNECTION") == "sqlite" {
+		return &phpDatabaseExtension{module: "pdo_sqlite", reason: "SQLite (DB_CONNECTION=sqlite in .env)", install: "sqlite3"}
+	}
+	return nil
+}
+
+// envValue returns the value of key in a dotenv file, unquoted, or "" when
+// the file or the key is missing.
+func envValue(path, key string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	value := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
+		name, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(name) != key {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+			v = v[1 : len(v)-1]
+		} else if i := strings.Index(v, " #"); i >= 0 {
+			v = strings.TrimSpace(v[:i])
+		}
+		value = v // the last assignment wins, as in Laravel
+	}
+	return value
+}
+
+// ensurePHPDatabaseExtension installs the PDO driver the project's database
+// needs (see requiredDatabaseExtension) for its PHP version when it is
+// missing. It returns a message for the user, and the install command when
+// the driver cannot be installed now.
+func (m *Manager) ensurePHPDatabaseExtension(projectPath string, cfg *config.Config) (string, error) {
+	ext := requiredDatabaseExtension(projectPath, cfg)
+	if ext == nil {
+		return "", nil
+	}
+	phpBin := m.platform.PHPBinary(cfg.PHP)
+	if php.HasExtension(phpBin, ext.module) {
+		return "", nil
+	}
+
+	mgr := php.NewExtensionManager(m.platform)
+	installCmd := mgr.InstallCommand(ext.install, cfg.PHP)
+	if !canRunSudo() {
+		return fmt.Sprintf("PHP %s lacks %s, which %s needs. Install it with: %s", cfg.PHP, ext.module, ext.reason, installCmd), nil
+	}
+	if errs := mgr.Install([]string{ext.install}, cfg.PHP); len(errs) > 0 {
+		return "", fmt.Errorf("installing %s for PHP %s failed (%v), install it with: %s", ext.module, cfg.PHP, errs[0], installCmd)
+	}
+	if !php.HasExtension(phpBin, ext.module) {
+		return "", fmt.Errorf("PHP %s still lacks %s, install it with: %s", cfg.PHP, ext.module, installCmd)
+	}
+	return fmt.Sprintf("Installed %s for PHP %s", ext.module, cfg.PHP), nil
+}
+
+// canRunSudo reports whether packages can be installed now: as root, or
+// through sudo without a password or with a terminal to ask for one.
+func canRunSudo() bool {
+	if os.Geteuid() == 0 {
+		return true
+	}
+	if _, err := exec.LookPath("sudo"); err != nil {
+		return false
+	}
+	if exec.Command("sudo", "-n", "true").Run() == nil {
+		return true
+	}
+	info, err := os.Stdin.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
 // ensureDatabase creates the database if it doesn't exist
 func (m *Manager) ensureDatabase(cfg *config.Config) error {
 	// Skip in test mode
@@ -518,36 +613,22 @@ func (m *Manager) ensureDatabase(cfg *config.Config) error {
 		return nil
 	}
 
-	dbService := cfg.Services.GetDatabaseService()
-	if dbService == nil {
-		return nil
+	db, err := cfg.Services.Database()
+	if err != nil || db == nil {
+		return err
 	}
 
 	dockerController := docker.NewDockerController(m.composeGen.ComposeFilePath())
-
-	// Determine service name (version dots are removed in docker-compose service names)
-	var serviceName, dbType, dbVersion string
-	if cfg.Services.HasMySQL() {
-		dbType = "mysql"
-		dbVersion = cfg.Services.MySQL.Version
-		serviceName = fmt.Sprintf("mysql%s", strings.ReplaceAll(dbVersion, ".", ""))
-	} else if cfg.Services.HasMariaDB() {
-		dbType = "mariadb"
-		dbVersion = cfg.Services.MariaDB.Version
-		serviceName = fmt.Sprintf("mariadb%s", strings.ReplaceAll(dbVersion, ".", ""))
+	if !dockerController.IsServiceRunning(db.ServiceName()) {
+		return fmt.Errorf("database service %s is not running", db.ServiceName())
 	}
-
-	if serviceName == "" {
-		return nil
-	}
-
-	// Wait for service to be healthy (simplified - in production would use proper health check)
-	if !dockerController.IsServiceRunning(serviceName) {
-		return fmt.Errorf("database service %s is not running", serviceName)
+	if err := db.WaitReady(databaseReadyTimeout); err != nil {
+		return err
 	}
 
 	// Create database (use sanitized name - hyphens replaced with underscores)
-	return dockerController.CreateDatabase(serviceName, cfg.DatabaseName(), docker.DBClientBin(dbType, dbVersion))
+	_, err = db.CreateDatabase(cfg.DatabaseName())
+	return err
 }
 
 // getStartedServices returns a list of started service names
@@ -557,11 +638,8 @@ func (m *Manager) getStartedServices(cfg *config.Config) []string {
 		"Nginx",
 	}
 
-	if cfg.Services.HasMySQL() {
-		services = append(services, fmt.Sprintf("MySQL %s", cfg.Services.MySQL.Version))
-	}
-	if cfg.Services.HasMariaDB() {
-		services = append(services, fmt.Sprintf("MariaDB %s", cfg.Services.MariaDB.Version))
+	if db, _ := cfg.Services.Database(); db != nil {
+		services = append(services, db.Label())
 	}
 	if cfg.Services.HasRedis() {
 		services = append(services, "Redis")
@@ -619,6 +697,10 @@ func (e *PHPNotInstalledError) Error() string {
 func (m *Manager) Init(projectPath string, projectName string, projectType string, phpVersion string) error {
 	configPath := filepath.Join(projectPath, config.ConfigFileName)
 
+	if !config.ValidProjectType(projectType) {
+		return fmt.Errorf("unknown project type %q, expected one of: %s", projectType, strings.Join(config.ProjectTypes, ", "))
+	}
+
 	// Check if file already exists
 	if _, err := os.Stat(configPath); err == nil {
 		return fmt.Errorf("%s file already exists", config.ConfigFileName)
@@ -636,10 +718,14 @@ func (m *Manager) Init(projectPath string, projectName string, projectType strin
 	// Build services block from global defaults
 	var services strings.Builder
 	services.WriteString("services:\n")
-	if defaults.MySQL != "" {
+	// One database engine: PostgreSQL for a Laravel project when it is the
+	// configured default, otherwise MySQL, otherwise MariaDB.
+	switch {
+	case projectType == config.ProjectTypeLaravel && defaults.Postgres != "":
+		services.WriteString(fmt.Sprintf("  postgres: \"%s\"\n", defaults.Postgres))
+	case defaults.MySQL != "":
 		services.WriteString(fmt.Sprintf("  mysql: \"%s\"\n", defaults.MySQL))
-	}
-	if defaults.MariaDB != "" {
+	case defaults.MariaDB != "":
 		services.WriteString(fmt.Sprintf("  mariadb: \"%s\"\n", defaults.MariaDB))
 	}
 	if defaults.Valkey {
@@ -647,31 +733,28 @@ func (m *Manager) Init(projectPath string, projectName string, projectType strin
 	} else if defaults.Redis {
 		services.WriteString("  redis: true\n")
 	}
-	if defaults.OpenSearch != "" {
+	// WordPress has no use for a search engine or message queue out of the
+	// box, and the global defaults are chosen with Magento in mind.
+	if defaults.OpenSearch != "" && projectType != config.ProjectTypeWordPress {
 		services.WriteString(fmt.Sprintf("  opensearch: \"%s\"\n", defaults.OpenSearch))
 	}
-	if defaults.RabbitMQ {
+	if defaults.RabbitMQ && projectType != config.ProjectTypeWordPress {
 		services.WriteString("  rabbitmq: true\n")
 	}
 	if defaults.Mailpit {
 		services.WriteString("  mailpit: true\n")
 	}
 
-	var content string
-	if projectType == config.ProjectTypeLaravel {
-		content = fmt.Sprintf(`name: %s
-type: laravel
-domains:
-  - host: %s
-php: "%s"
-%s`, projectName, domain, phpVersion, services.String())
-	} else {
-		content = fmt.Sprintf(`name: %s
-domains:
-  - host: %s
-php: "%s"
-%s`, projectName, domain, phpVersion, services.String())
+	// Magento is the default type and is left out of the file.
+	typeLine := ""
+	if projectType != "" && projectType != config.ProjectTypeMagento {
+		typeLine = "type: " + projectType + "\n"
 	}
+	content := fmt.Sprintf(`name: %s
+%sdomains:
+  - host: %s
+php: "%s"
+%s`, projectName, typeLine, domain, phpVersion, services.String())
 
 	return os.WriteFile(configPath, []byte(content), 0644)
 }

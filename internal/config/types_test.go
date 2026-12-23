@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -129,6 +131,37 @@ func TestConfig_Validate(t *testing.T) {
 			},
 			expectError: true,
 			errorField:  "php",
+		},
+		{
+			name: "laravel type",
+			config: Config{
+				Name:    "myapp",
+				Type:    ProjectTypeLaravel,
+				Domains: []Domain{{Host: "myapp.test"}},
+				PHP:     "8.3",
+			},
+			expectError: false,
+		},
+		{
+			name: "wordpress type",
+			config: Config{
+				Name:    "myblog",
+				Type:    ProjectTypeWordPress,
+				Domains: []Domain{{Host: "myblog.test"}},
+				PHP:     "8.3",
+			},
+			expectError: false,
+		},
+		{
+			name: "unknown type",
+			config: Config{
+				Name:    "myblog",
+				Type:    "WordPress",
+				Domains: []Domain{{Host: "myblog.test"}},
+				PHP:     "8.3",
+			},
+			expectError: true,
+			errorField:  "type",
 		},
 	}
 
@@ -343,6 +376,137 @@ func TestServices_GetDatabaseService(t *testing.T) {
 			}
 			if got.Version != tt.expectedVersion {
 				t.Errorf("Version = %v, want %v", got.Version, tt.expectedVersion)
+			}
+		})
+	}
+}
+
+func TestDomain_GetRootForProject(t *testing.T) {
+	tests := []struct {
+		name        string
+		domain      Domain
+		projectType string
+		files       []string // created in the project directory
+		dirs        []string // created in the project directory
+		expected    string
+	}{
+		{
+			name:        "explicit root wins over WordPress detection",
+			domain:      Domain{Host: "blog.test", Root: "htdocs"},
+			projectType: ProjectTypeWordPress,
+			files:       []string{"wp-load.php"},
+			expected:    "htdocs",
+		},
+		{
+			name:        "classic WordPress is served from the project directory",
+			projectType: ProjectTypeWordPress,
+			files:       []string{"wp-load.php", "index.php"},
+			expected:    ".",
+		},
+		{
+			name:        "classic WordPress ignores an unrelated public directory",
+			projectType: ProjectTypeWordPress,
+			files:       []string{"wp-load.php"},
+			dirs:        []string{"public"},
+			expected:    ".",
+		},
+		{
+			name:        "Bedrock web directory is discovered",
+			projectType: ProjectTypeWordPress,
+			files:       []string{"composer.json"},
+			dirs:        []string{"web", "web/wp"},
+			expected:    "web",
+		},
+		{
+			name:        "empty WordPress project defaults to the project directory",
+			projectType: ProjectTypeWordPress,
+			expected:    ".",
+		},
+		{
+			name:        "wp-load.php directory does not count",
+			projectType: ProjectTypeWordPress,
+			dirs:        []string{"wp-load.php", "public"},
+			expected:    "public",
+		},
+		{
+			name:        "wp-load.php in a Magento project is ignored",
+			projectType: ProjectTypeMagento,
+			files:       []string{"wp-load.php"},
+			dirs:        []string{"pub"},
+			expected:    "pub",
+		},
+		{
+			name:        "empty Laravel project defaults to public",
+			projectType: ProjectTypeLaravel,
+			expected:    "public",
+		},
+		{
+			name:        "empty Magento project defaults to pub",
+			projectType: ProjectTypeMagento,
+			expected:    "pub",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, d := range tt.dirs {
+				if err := os.MkdirAll(filepath.Join(dir, d), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, f := range tt.files {
+				if err := os.WriteFile(filepath.Join(dir, f), []byte("<?php\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := tt.domain.GetRootForProject(dir, tt.projectType); got != tt.expected {
+				t.Errorf("GetRootForProject() = %q, want %q", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestDomain_GetRootForType(t *testing.T) {
+	tests := []struct {
+		projectType string
+		expected    string
+	}{
+		{ProjectTypeMagento, "pub"},
+		{"", "pub"},
+		{ProjectTypeLaravel, "public"},
+		{ProjectTypeWordPress, "."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.projectType, func(t *testing.T) {
+			d := Domain{Host: "x.test"}
+			if got := d.GetRootForType(tt.projectType); got != tt.expected {
+				t.Errorf("GetRootForType(%q) = %q, want %q", tt.projectType, got, tt.expected)
+			}
+			cfg := Config{Type: tt.projectType}
+			if got := cfg.GetDefaultRoot(); got != tt.expected {
+				t.Errorf("GetDefaultRoot() for %q = %q, want %q", tt.projectType, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestValidProjectType(t *testing.T) {
+	tests := []struct {
+		value string
+		valid bool
+	}{
+		{"", true},
+		{"magento", true},
+		{"laravel", true},
+		{"wordpress", true},
+		{"WordPress", false},
+		{"symfony", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			if got := ValidProjectType(tt.value); got != tt.valid {
+				t.Errorf("ValidProjectType(%q) = %v, want %v", tt.value, got, tt.valid)
 			}
 		})
 	}

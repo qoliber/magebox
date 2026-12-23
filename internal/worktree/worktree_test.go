@@ -254,33 +254,127 @@ func TestMergeClone(t *testing.T) {
 	}
 }
 
-func TestDependencyPaths(t *testing.T) {
-	root := t.TempDir()
-	for _, dir := range []string{
-		"vendor/acme",
-		"pub/media/catalog",
-		"node_modules/x",
-		"app/design/frontend/Acme/theme/web/tailwind/node_modules/y",
-		"vendor/acme/node_modules/z",
-		"var/node_modules",
-		".claude/worktrees/qa/node_modules",
-	} {
-		if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
-			t.Fatal(err)
-		}
+func git(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	c := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
-	writeFile(t, filepath.Join(root, "auth.json"), "{}")
+}
 
-	got := DependencyPaths(root)
-	want := []string{
-		"vendor",
-		"auth.json",
-		filepath.Join("pub", "media"),
-		filepath.Join("app", "design", "frontend", "Acme", "theme", "web", "tailwind", "node_modules"),
-		"node_modules",
+// gitProject creates a repository with a commit of tracked, and ignored files.
+func gitProject(t *testing.T, gitignore string, tracked, ignored []string) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("DependencyPaths = %#v, want %#v", got, want)
+	git(t, root, "init", "-q")
+	writeFile(t, filepath.Join(root, ".gitignore"), gitignore)
+	for _, f := range tracked {
+		writeFile(t, filepath.Join(root, f), "tracked")
+	}
+	git(t, root, "add", "-Af")
+	git(t, root, "commit", "-qm", "init")
+	for _, f := range ignored {
+		writeFile(t, filepath.Join(root, f), "ignored")
+	}
+	return root
+}
+
+func TestDependencyPaths(t *testing.T) {
+	tests := []struct {
+		name      string
+		magento   bool
+		gitignore string
+		tracked   []string
+		ignored   []string
+		want      []string
+	}{
+		{
+			name:    "magento with base files ignored",
+			magento: true,
+			gitignore: "/vendor/*\n!/vendor/.htaccess\n/pub/media/*\n!/pub/media/.htaccess\n/pub/static/*\nnode_modules\n" +
+				"/var/*\n/generated/*\n/bin/magento\n/pub/index.php\n/app/bootstrap.php\n/app/etc/env.php\n/auth.json\n" +
+				"/setup/\n/.magebox.local.yaml\n/.claude/\n",
+			tracked: []string{"composer.json", "vendor/.htaccess", "pub/media/.htaccess", "app/etc/config.php",
+				"app/design/theme/package.json", "bin/.keep"},
+			ignored: []string{"vendor/acme/a.php", "vendor/autoload.php", "pub/media/catalog/a.jpg", "pub/static/x.js",
+				"node_modules/x/a.js", "app/design/theme/node_modules/y/a.js", "var/log/a.log", "generated/code/a.php",
+				"bin/magento", "pub/index.php", "app/bootstrap.php", "app/etc/env.php", "auth.json", "setup/index.php",
+				".magebox.local.yaml", ".claude/settings.local.json"},
+			want: []string{"app/bootstrap.php", "app/design/theme/node_modules", "auth.json", "bin/magento",
+				"node_modules", "pub/index.php", "pub/media", "setup", "vendor"},
+		},
+		{
+			name:      "ignored directories holding skipped paths are split",
+			magento:   true,
+			gitignore: "/pub/\n/app/\n",
+			tracked:   []string{"composer.json"},
+			ignored:   []string{"pub/index.php", "pub/media/a.jpg", "pub/static/x.js", "app/etc/env.php", "app/etc/di.xml", "app/bootstrap.php"},
+			want:      []string{"app/bootstrap.php", "app/etc/di.xml", "pub/index.php", "pub/media"},
+		},
+		{
+			name:      "laravel keeps its database settings to itself",
+			gitignore: "/vendor/\n.env\n/bootstrap/cache/*\n/public/build/\n",
+			tracked:   []string{"composer.json", "bootstrap/app.php"},
+			ignored:   []string{"vendor/autoload.php", ".env", "bootstrap/cache/config.php", "public/build/app.js"},
+			want:      []string{"public", "vendor"},
+		},
+		{
+			name:      "untracked files that are not ignored stay behind",
+			magento:   true,
+			gitignore: "/vendor/\n",
+			tracked:   []string{"composer.json"},
+			ignored:   []string{"vendor/autoload.php", "notes.txt"},
+			want:      []string{"vendor"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DependencyPaths(gitProject(t, tt.gitignore, tt.tracked, tt.ignored), tt.magento)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("DependencyPaths = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Worktrees made by other tools must not be copied into a new one.
+func TestDependencyPathsSkipsOtherWorktrees(t *testing.T) {
+	root := gitProject(t, "/.worktrees/\n", []string{"composer.json"}, []string{".worktrees/notes.txt"})
+	git(t, root, "worktree", "add", "-q", "-b", "other", filepath.Join(root, ".worktrees", "other"))
+	got, err := DependencyPaths(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{filepath.Join(".worktrees", "notes.txt")}; !reflect.DeepEqual(got, want) {
+		t.Errorf("DependencyPaths = %q, want %q", got, want)
+	}
+}
+
+func TestMergeLink(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(src, "catalog/a.jpg"), "main")
+	writeFile(t, filepath.Join(src, "wysiwyg/.htaccess"), "main")
+	writeFile(t, filepath.Join(src, "wysiwyg/b.jpg"), "main")
+	writeFile(t, filepath.Join(dst, "wysiwyg/.htaccess"), "tracked")
+
+	linked, err := MergeLink(src, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"catalog", filepath.Join("wysiwyg", "b.jpg")}; !reflect.DeepEqual(linked, want) {
+		t.Errorf("linked = %q, want %q", linked, want)
+	}
+	if target, err := os.Readlink(filepath.Join(dst, "catalog")); err != nil || target != filepath.Join(src, "catalog") {
+		t.Errorf("catalog links to %q (%v)", target, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dst, "wysiwyg/.htaccess")); string(got) != "tracked" {
+		t.Errorf("tracked file replaced: %q", got)
 	}
 }
 

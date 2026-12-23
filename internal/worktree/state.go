@@ -14,7 +14,8 @@ type State struct {
 	// Strip is the strip specification the database was copied with, reused
 	// when an interrupted copy is redone.
 	Strip string `json:"strip,omitempty"`
-	// MediaCopied is set once pub/media has been cloned from the main project.
+	// MediaCopied is set once pub/media has been cloned from, or linked to, the
+	// main project.
 	MediaCopied bool `json:"media_copied,omitempty"`
 	// Fingerprint identifies the code and configuration the Magento checks
 	// (setup:upgrade, app:config:import) last passed for.
