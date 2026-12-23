@@ -5,6 +5,18 @@ All notable changes to MageBox will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **Docker Services Only Listen on This Machine** - Databases, Redis/Valkey, OpenSearch, Elasticsearch, RabbitMQ, Mailpit, phpMyAdmin, Elasticvue, Portainer and Varnish were published on every network interface, with well-known passwords or none at all, so anyone on the same network could connect. They are now published on `127.0.0.1`. The next `magebox start` recreates the containers and keeps their data. To connect from another machine, use an SSH tunnel.
+- **PHP Version Can No Longer Point to Another Program** - The `php` value in `.magebox.yaml` became part of the path of the PHP binary without a check, so a cloned project could make MageBox or the `php`, `composer` and `blackfire` wrappers run a file of its own. Values that are not a version number are now rejected.
+- **Project Name Is Validated** - A name such as `host=example.com` was passed to `psql` and `pg_dump`, which read it as a connection string. Names may now contain letters, digits, dots, hyphens and underscores. `magebox init` and `magebox new` derive a valid default from the directory name.
+
+### Fixed
+
+- **CLI Wrappers Update Themselves** - Installed `php`, `composer` and `blackfire` wrappers were never replaced after an upgrade, not even by `magebox bootstrap`. `magebox start` now replaces outdated ones.
+
 ## [2.4.1] - 2026-12-20
 
 ### Added

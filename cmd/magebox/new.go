@@ -526,14 +526,24 @@ func runNew(cmd *cobra.Command, args []string) error {
 			projectDir = filepath.Join(cwd, cleanTarget)
 		}
 	}
-	projectName := filepath.Base(projectDir)
+	projectName := config.ProjectNameFrom(filepath.Base(projectDir))
 
 	fmt.Printf("  Project directory: %s\n", cli.Highlight(projectDir))
-	fmt.Printf("  Project name [%s]: ", projectName)
-	nameInput, _ := reader.ReadString('\n')
-	nameInput = strings.TrimSpace(nameInput)
-	if nameInput != "" {
-		projectName = nameInput
+	for {
+		fmt.Printf("  Project name [%s]: ", projectName)
+		nameInput, readErr := reader.ReadString('\n')
+		nameInput = strings.TrimSpace(nameInput)
+		if nameInput == "" {
+			break
+		}
+		if config.ValidProjectName(nameInput) {
+			projectName = nameInput
+			break
+		}
+		if readErr != nil {
+			return fmt.Errorf("project name %q is not valid, %s", nameInput, config.ProjectNameRule)
+		}
+		cli.PrintWarning("%q is not valid, %s", nameInput, config.ProjectNameRule)
 	}
 
 	// Domain
@@ -926,10 +936,10 @@ func runNewQuick(targetDir string, p *platform.Platform) error {
 			return fmt.Errorf("failed to get current directory: %w", err)
 		}
 		projectDir = cwd
-		projectName = filepath.Base(cwd)
+		projectName = config.ProjectNameFrom(filepath.Base(cwd))
 	} else {
 		projectDir, _ = filepath.Abs(cleanTarget)
-		projectName = filepath.Base(cleanTarget)
+		projectName = config.ProjectNameFrom(filepath.Base(cleanTarget))
 	}
 
 	// Domain from project name

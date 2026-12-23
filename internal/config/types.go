@@ -399,6 +399,12 @@ func (c *Config) Validate() error {
 	if c.Name == "" {
 		return &ValidationError{Field: "name", Message: "name is required"}
 	}
+	if !ValidProjectName(c.Name) {
+		return &ValidationError{
+			Field:   "name",
+			Message: fmt.Sprintf("%q is not valid, %s", c.Name, ProjectNameRule),
+		}
+	}
 	// An unknown type would otherwise get the Magento vhost without a word.
 	if !ValidProjectType(c.Type) {
 		return &ValidationError{
@@ -430,6 +436,12 @@ func (c *Config) Validate() error {
 	}
 	if c.PHP == "" {
 		return &ValidationError{Field: "php", Message: "php version is required"}
+	}
+	if !phpVersionPattern.MatchString(c.PHP) {
+		return &ValidationError{
+			Field:   "php",
+			Message: fmt.Sprintf("%q is not a valid PHP version, expected a version like \"8.3\"", c.PHP),
+		}
 	}
 	if _, err := c.Services.Database(); err != nil {
 		return &ValidationError{Field: "services", Message: strings.TrimPrefix(err.Error(), "services: ")}
@@ -618,6 +630,35 @@ var hostPattern = regexp.MustCompile(`^(\*\.)?` + hostLabel + `(\.` + hostLabel 
 
 // storeCodePattern is the rule Magento itself applies to store and website codes.
 var storeCodePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
+
+// projectNamePattern keeps a name usable as a file name, an nginx identifier
+// and a database name.
+var projectNamePattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+
+// ProjectNameRule describes projectNamePattern in error messages.
+const ProjectNameRule = "it may only contain letters, digits, dots, hyphens and underscores and must start with a letter, digit or underscore"
+
+// phpVersionPattern accepts "8.3", "83" and "php8.3". The version becomes part
+// of the path of the PHP binary MageBox runs.
+var phpVersionPattern = regexp.MustCompile(`^(php|PHP)?[0-9]+(\.[0-9]+)*$`)
+
+// ValidProjectName reports whether name is safe to use in paths, in nginx and
+// PHP-FPM configuration, and as an argument to database clients: psql and
+// pg_dump read a name containing "=" as a connection string.
+func ValidProjectName(name string) bool {
+	return projectNamePattern.MatchString(name)
+}
+
+// ProjectNameFrom turns a directory name into a valid project name.
+func ProjectNameFrom(dir string) string {
+	name := strings.Trim(invalidNameChars.ReplaceAllString(dir, "-"), "-.")
+	if name == "" {
+		return "project"
+	}
+	return name
+}
+
+var invalidNameChars = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
 
 // ValidHost reports whether host is a hostname that is safe to write into nginx
 // and certificate configuration. Hosts end up unquoted in shared nginx files,
