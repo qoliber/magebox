@@ -183,7 +183,7 @@ Services run in Docker for isolation and easy versioning:
 
 | Service | Purpose | Why Docker? |
 |---------|---------|-------------|
-| MySQL/MariaDB | Database | Easy version switching, data isolation |
+| MySQL/MariaDB/PostgreSQL | Database | Easy version switching, data isolation |
 | Redis | Session/Cache | Stateless, quick startup |
 | OpenSearch | Catalog search | Complex setup, consistent versions |
 | RabbitMQ | Message queue | Isolated from system |
@@ -374,7 +374,7 @@ Each level can override settings from the level above, allowing team-wide defaul
 
 ## Service Port Allocation
 
-To avoid conflicts, each database version uses a unique port:
+To avoid conflicts, each database version uses a unique port, computed from the version (see [Service Ports](/reference/ports)):
 
 | Service | Port |
 |---------|------|
@@ -384,6 +384,7 @@ To avoid conflicts, each database version uses a unique port:
 | MariaDB 10.4 | 33104 |
 | MariaDB 10.6 | 33106 |
 | MariaDB 11.4 | 33114 |
+| PostgreSQL 18 | 54318 |
 | Redis | 6379 |
 | OpenSearch | 9200 |
 | RabbitMQ | 5672 / 15672 |

@@ -17,6 +17,7 @@ import (
 
 	"qoliber/magebox/internal/cli"
 	"qoliber/magebox/internal/config"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/docker"
 	"qoliber/magebox/internal/magerunwrapper"
 	"qoliber/magebox/internal/nginx"
@@ -322,9 +323,13 @@ func runCheck(cmd *cobra.Command, args []string) error {
 	fmt.Println()
 
 	// Check 5: Database connectivity
-	if cfg != nil && cfg.Services.HasMySQL() {
+	var projectDB *database.Instance
+	if cfg != nil {
+		projectDB, _ = cfg.Services.Database()
+	}
+	if projectDB != nil {
 		fmt.Println(cli.Header("Database"))
-		dbResult := checkDatabaseConnection(p, cfg)
+		dbResult := checkDatabaseConnection(projectDB, cfg.DatabaseName())
 		results = append(results, dbResult)
 		printCheckResult(dbResult)
 		fmt.Println()
@@ -633,55 +638,31 @@ func getMkcertCARoot() string {
 	return strings.TrimSpace(string(output))
 }
 
-func checkDatabaseConnection(p *platform.Platform, cfg *config.Config) checkResult {
-	composeGen := docker.NewComposeGenerator(p)
-	composeFile := composeGen.ComposeFilePath()
-
-	var serviceName string
-	var port string
-	var dbType, dbVersion string
-
-	if cfg.Services.HasMySQL() {
-		dbType = "mysql"
-		dbVersion = cfg.Services.MySQL.Version
-		serviceName = fmt.Sprintf("mysql%s", strings.ReplaceAll(dbVersion, ".", ""))
-		switch dbVersion {
-		case "8.4":
-			port = "33084"
-		default:
-			port = "33080"
-		}
-	} else if cfg.Services.HasMariaDB() {
-		dbType = "mariadb"
-		dbVersion = cfg.Services.MariaDB.Version
-		serviceName = fmt.Sprintf("mariadb%s", strings.ReplaceAll(dbVersion, ".", ""))
-		port = "33106"
-	}
-
-	// Try to connect via TCP
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%s", port), 2*time.Second)
+// checkDatabaseConnection checks that the project's database server accepts
+// connections on its port and that the project's database exists.
+func checkDatabaseConnection(db *database.Instance, dbName string) checkResult {
+	port := db.HostPort()
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
 	if err != nil {
 		return checkResult{
 			name:    "Database",
 			status:  "error",
-			message: fmt.Sprintf("Cannot connect to port %s", port),
+			message: fmt.Sprintf("Cannot connect to %s on port %d", db.Label(), port),
 		}
 	}
 	conn.Close()
 
-	// Check if database exists
-	dockerCtrl := docker.NewDockerController(composeFile)
-	if dockerCtrl.DatabaseExists(serviceName, cfg.Name, docker.DBClientBin(dbType, dbVersion)) {
+	if exists, err := db.DatabaseExists(dbName); err == nil && exists {
 		return checkResult{
 			name:    "Database",
 			status:  "ok",
-			message: fmt.Sprintf("Connected, database '%s' exists", cfg.Name),
+			message: fmt.Sprintf("Connected to %s, database '%s' exists", db.Label(), dbName),
 		}
 	}
 
 	return checkResult{
 		name:    "Database",
 		status:  "warning",
-		message: fmt.Sprintf("Connected, but database '%s' not found", cfg.Name),
+		message: fmt.Sprintf("Connected to %s, but database '%s' not found", db.Label(), dbName),
 	}
 }

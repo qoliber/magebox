@@ -6,18 +6,52 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"qoliber/magebox/internal/database"
 )
 
 // Project types
 const (
-	ProjectTypeMagento = "magento"
-	ProjectTypeLaravel = "laravel"
+	ProjectTypeMagento   = "magento"
+	ProjectTypeLaravel   = "laravel"
+	ProjectTypeWordPress = "wordpress"
 )
+
+// ProjectTypes lists every supported project type, in the order help texts
+// and error messages show them.
+var ProjectTypes = []string{ProjectTypeMagento, ProjectTypeLaravel, ProjectTypeWordPress}
+
+// ValidProjectType reports whether t is a supported project type. An empty
+// value is valid and means "magento".
+func ValidProjectType(t string) bool {
+	if t == "" {
+		return true
+	}
+	for _, known := range ProjectTypes {
+		if t == known {
+			return true
+		}
+	}
+	return false
+}
+
+// defaultRootForType returns the document root a project type uses when no
+// root is configured and none can be discovered.
+func defaultRootForType(projectType string) string {
+	switch projectType {
+	case ProjectTypeLaravel:
+		return "public"
+	case ProjectTypeWordPress:
+		return "."
+	default:
+		return "pub"
+	}
+}
 
 // Config represents the merged configuration from .magebox and .magebox.local
 type Config struct {
 	Name          string             `yaml:"name"`
-	Type          string             `yaml:"type,omitempty"` // Project type: "magento" (default) or "laravel"
+	Type          string             `yaml:"type,omitempty"` // Project type: "magento" (default), "laravel" or "wordpress"
 	Domains       []Domain           `yaml:"domains"`
 	PHP           string             `yaml:"php"`
 	PHPINI        map[string]string  `yaml:"php_ini,omitempty"`
@@ -54,12 +88,14 @@ func (c *Config) IsLaravel() bool {
 	return c.GetType() == ProjectTypeLaravel
 }
 
+// IsWordPress returns true if this is a WordPress project
+func (c *Config) IsWordPress() bool {
+	return c.GetType() == ProjectTypeWordPress
+}
+
 // GetDefaultRoot returns the default document root for this project type
 func (c *Config) GetDefaultRoot() string {
-	if c.GetType() == ProjectTypeLaravel {
-		return "public"
-	}
-	return "pub"
+	return defaultRootForType(c.GetType())
 }
 
 // TestingConfig represents the testing configuration
@@ -197,6 +233,7 @@ type Domain struct {
 type Services struct {
 	MySQL         *ServiceConfig `yaml:"mysql,omitempty"`
 	MariaDB       *ServiceConfig `yaml:"mariadb,omitempty"`
+	Postgres      *ServiceConfig `yaml:"postgres,omitempty"`
 	Redis         *ServiceConfig `yaml:"redis,omitempty"`
 	Valkey        *ServiceConfig `yaml:"valkey,omitempty"`
 	OpenSearch    *ServiceConfig `yaml:"opensearch,omitempty"`
@@ -286,10 +323,7 @@ func (d *Domain) GetRootForType(projectType string) string {
 	if d.Root != "" {
 		return d.Root
 	}
-	if projectType == ProjectTypeLaravel {
-		return "public"
-	}
-	return "pub"
+	return defaultRootForType(projectType)
 }
 
 // webrootCandidates lists common webroot directories in priority order.
@@ -297,20 +331,29 @@ func (d *Domain) GetRootForType(projectType string) string {
 var webrootCandidates = []string{"pub", "public", "web", "htdocs", "httpdocs"}
 
 // GetRootForProject returns the document root, auto-discovering it from the
-// project directory when no explicit root is configured. It checks for common
-// webroot directories (pub, public, web, htdocs, httpdocs) and returns the
-// first one that exists. Falls back to the project-type default.
+// project directory when no explicit root is configured. A WordPress project
+// whose core sits in the project directory itself is served from there. Then
+// it checks for common webroot directories (pub, public, web, htdocs,
+// httpdocs) and returns the first one that exists, which finds Bedrock's
+// web/. Falls back to the project-type default.
 func (d *Domain) GetRootForProject(projectPath, projectType string) string {
 	if d.Root != "" {
 		return d.Root
 	}
+	if projectType == ProjectTypeWordPress && isWordPressRoot(projectPath) {
+		return "."
+	}
 	if detected := discoverRoot(projectPath); detected != "" {
 		return detected
 	}
-	if projectType == ProjectTypeLaravel {
-		return "public"
-	}
-	return "pub"
+	return defaultRootForType(projectType)
+}
+
+// isWordPressRoot reports whether dir holds WordPress core itself, as a
+// classic installation does.
+func isWordPressRoot(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, "wp-load.php"))
+	return err == nil && !info.IsDir()
 }
 
 // discoverRoot checks for common webroot directories inside projectPath
@@ -356,6 +399,13 @@ func (c *Config) Validate() error {
 	if c.Name == "" {
 		return &ValidationError{Field: "name", Message: "name is required"}
 	}
+	// An unknown type would otherwise get the Magento vhost without a word.
+	if !ValidProjectType(c.Type) {
+		return &ValidationError{
+			Field:   "type",
+			Message: fmt.Sprintf("%q is not a valid project type, expected one of: %s", c.Type, strings.Join(ProjectTypes, ", ")),
+		}
+	}
 	if len(c.Domains) == 0 {
 		return &ValidationError{Field: "domains", Message: "at least one domain is required"}
 	}
@@ -380,6 +430,17 @@ func (c *Config) Validate() error {
 	}
 	if c.PHP == "" {
 		return &ValidationError{Field: "php", Message: "php version is required"}
+	}
+	if _, err := c.Services.Database(); err != nil {
+		return &ValidationError{Field: "services", Message: strings.TrimPrefix(err.Error(), "services: ")}
+	}
+	// Magento and WordPress cannot run on PostgreSQL; the project would only
+	// fail later, during installation.
+	if c.Services.HasPostgres() && c.GetType() != ProjectTypeLaravel {
+		return &ValidationError{
+			Field:   "services",
+			Message: fmt.Sprintf("postgres is only supported for type: laravel, this project is type: %s", c.GetType()),
+		}
 	}
 	for i, d := range c.Domains {
 		if !validStoreTypes[d.StoreType] {
@@ -484,13 +545,56 @@ func (s *Services) HasPhpMyAdmin() bool {
 	return s.PhpMyAdmin != nil && s.PhpMyAdmin.Enabled
 }
 
-// GetDatabaseService returns the configured database service (MySQL or MariaDB)
-func (s *Services) GetDatabaseService() *ServiceConfig {
-	if s.HasMySQL() {
-		return s.MySQL
+// HasPostgres reports whether the project uses PostgreSQL.
+func (s *Services) HasPostgres() bool {
+	return s.Postgres != nil && s.Postgres.Enabled
+}
+
+// databaseServices returns the services entry of every database engine, keyed
+// by engine name.
+func (s *Services) databaseServices() map[string]*ServiceConfig {
+	return map[string]*ServiceConfig{
+		"mysql":    s.MySQL,
+		"mariadb":  s.MariaDB,
+		"postgres": s.Postgres,
 	}
-	if s.HasMariaDB() {
-		return s.MariaDB
+}
+
+// DatabaseEngines returns the names of the database engines the project
+// enables, in database.Names order. A valid configuration has at most one.
+func (s *Services) DatabaseEngines() []string {
+	svcs := s.databaseServices()
+	var names []string
+	for _, name := range database.Names() {
+		if svc := svcs[name]; svc != nil && svc.Enabled {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// Database returns the project's database instance, or nil when the project
+// has no database. It fails for more than one engine or an invalid version.
+func (s *Services) Database() (*database.Instance, error) {
+	engines := s.DatabaseEngines()
+	switch len(engines) {
+	case 0:
+		return nil, nil
+	case 1:
+	default:
+		return nil, fmt.Errorf("services: only one database engine can be enabled, found %s", strings.Join(engines, " and "))
+	}
+	inst, err := database.New(engines[0], s.databaseServices()[engines[0]].Version)
+	if err != nil {
+		return nil, fmt.Errorf("services.%s: %w", engines[0], err)
+	}
+	return &inst, nil
+}
+
+// GetDatabaseService returns the configured database service
+func (s *Services) GetDatabaseService() *ServiceConfig {
+	if engines := s.DatabaseEngines(); len(engines) > 0 {
+		return s.databaseServices()[engines[0]]
 	}
 	return nil
 }

@@ -14,6 +14,9 @@ Reference for all service ports used by MageBox.
 | MariaDB 10.4 | 33104 | TCP | Database |
 | MariaDB 10.6 | 33106 | TCP | Database |
 | MariaDB 11.4 | 33114 | TCP | Database |
+| PostgreSQL 15–19 | 54315–54319 | TCP | Database (Laravel) |
+| Default MySQL/MariaDB | 3306 | TCP | Database, also on its version port |
+| Default PostgreSQL | 5432 | TCP | Database, also on its version port |
 | Redis/Valkey | 6379 | TCP | Cache/Sessions |
 | OpenSearch | 9200 | HTTP | Search |
 | Elasticsearch | 9500 | HTTP | Search |
@@ -29,22 +32,32 @@ Reference for all service ports used by MageBox.
 
 ### Port Naming Convention
 
-Database ports follow a pattern: `33` + version digits
+Each database engine and version has its own port, computed from the version:
+
+- **MySQL and MariaDB:** 33000 + major × 10 + minor
+- **PostgreSQL:** 54300 + major
 
 | Version | Calculation | Port |
 |---------|-------------|------|
-| MySQL 5.7 | 33 + 057 | 33057 |
-| MySQL 8.0 | 33 + 080 | 33080 |
-| MySQL 8.4 | 33 + 084 | 33084 |
-| MariaDB 10.4 | 33 + 104 | 33104 |
-| MariaDB 10.6 | 33 + 106 | 33106 |
-| MariaDB 11.4 | 33 + 114 | 33114 |
+| MySQL 5.7 | 33000 + 57 | 33057 |
+| MySQL 8.0 | 33000 + 80 | 33080 |
+| MySQL 8.4 | 33000 + 84 | 33084 |
+| MariaDB 10.4 | 33000 + 104 | 33104 |
+| MariaDB 10.6 | 33000 + 106 | 33106 |
+| MariaDB 10.11 | 33000 + 111 | 33111 |
+| MariaDB 11.4 | 33000 + 114 | 33114 |
+| PostgreSQL 17 | 54300 + 17 | 54317 |
+| PostgreSQL 18 | 54300 + 18 | 54318 |
+
+A version not in this table, such as MariaDB 11.8 (33118), gets its port from the same formula.
+
+The version set in `default_services` is also published on the engine's standard port: 3306 for MySQL, or for MariaDB when no MySQL container runs, and 5432 for PostgreSQL.
 
 ### Why Different Ports?
 
 Using unique ports per version allows:
 - Running multiple database versions simultaneously
-- Different projects with different MySQL/MariaDB versions
+- Different projects with different MySQL, MariaDB or PostgreSQL versions
 - No port conflicts
 
 ### Connection Strings
@@ -67,6 +80,9 @@ mysql -h 127.0.0.1 -P 33106 -u root -pmagebox
 
 # MariaDB 11.4
 mysql -h 127.0.0.1 -P 33114 -u root -pmagebox
+
+# PostgreSQL 18
+PGPASSWORD=magebox psql -h 127.0.0.1 -p 54318 -U root
 ```
 
 ## Web Server Ports

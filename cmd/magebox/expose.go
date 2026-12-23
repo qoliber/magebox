@@ -18,7 +18,7 @@ import (
 
 	"qoliber/magebox/internal/cli"
 	"qoliber/magebox/internal/config"
-	"qoliber/magebox/internal/docker"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/nginx"
 	"qoliber/magebox/internal/platform"
 	"qoliber/magebox/internal/ssl"
@@ -149,7 +149,7 @@ func runExpose(cmd *cobra.Command, args []string) error {
 	}
 
 	// Get database info for direct SQL operations
-	db, err := getDbInfo(cfg)
+	db, err := projectDatabase(cfg)
 	if err != nil {
 		cli.PrintWarning("Could not determine database info: %v", err)
 	}
@@ -296,7 +296,7 @@ func runExposeStop(cmd *cobra.Command, args []string) error {
 	phpBin := p.PHPBinary(cfg.PHP)
 
 	if cfg.IsMagento() {
-		db, _ := getDbInfo(cfg)
+		db, _ := projectDatabase(cfg)
 		revertExposeState(db, cfg.DatabaseName(), phpBin, cwd, stateFile)
 	}
 	removeTunnelDomain(p, cwd, cfg)
@@ -375,7 +375,7 @@ func runExposeStatus(cmd *cobra.Command, args []string) error {
 
 // saveExposeState captures the current base URL state from the database
 // and backs up env.php for later restoration
-func saveExposeState(db *dbInfo, dbName, phpBin, cwd, stateFile, localDomain string) {
+func saveExposeState(db *database.Instance, dbName, phpBin, cwd, stateFile, localDomain string) {
 	_ = phpBin // reserved for future use
 	fmt.Print("Saving current base URLs... ")
 
@@ -392,12 +392,9 @@ func saveExposeState(db *dbInfo, dbName, phpBin, cwd, stateFile, localDomain str
 			strings.Join(pathConditions, ","),
 		)
 
-		cmd := exec.Command("docker", "exec", db.ContainerName,
-			"mysql", "-uroot", "-p"+docker.DefaultDBRootPassword,
-			"-N", "-B", dbName, "-e", query)
-		if out, err := cmd.Output(); err == nil {
+		if out, err := db.Query(dbName, query); err == nil {
 			localBaseURL := fmt.Sprintf("https://%s/", localDomain)
-			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 				if line == "" {
 					continue
 				}
@@ -457,7 +454,7 @@ func saveExposeState(db *dbInfo, dbName, phpBin, cwd, stateFile, localDomain str
 }
 
 // setAllBaseURLs updates base URLs in both core_config_data and env.php
-func setAllBaseURLs(db *dbInfo, dbName, phpBin, cwd, tunnelBaseURL string) {
+func setAllBaseURLs(db *database.Instance, dbName, phpBin, cwd, tunnelBaseURL string) {
 	// 1. Update all rows in core_config_data via SQL
 	if db != nil {
 		fmt.Print("Updating base URLs in database... ")
@@ -477,10 +474,7 @@ func setAllBaseURLs(db *dbInfo, dbName, phpBin, cwd, tunnelBaseURL string) {
 			)
 		}
 		query := strings.Join(statements, "; ")
-		cmd := exec.Command("docker", "exec", db.ContainerName,
-			"mysql", "-uroot", "-p"+docker.DefaultDBRootPassword,
-			dbName, "-e", query)
-		if err := cmd.Run(); err != nil {
+		if _, err := db.Query(dbName, query); err != nil {
 			fmt.Println(cli.Error("failed"))
 		} else {
 			fmt.Println(cli.Success("done"))
@@ -537,7 +531,7 @@ echo "ok";
 }
 
 // revertExposeState restores the base URLs from saved state
-func revertExposeState(db *dbInfo, dbName, phpBin, cwd, stateFile string) {
+func revertExposeState(db *database.Instance, dbName, phpBin, cwd, stateFile string) {
 	data, err := os.ReadFile(stateFile)
 	if err != nil {
 		return
@@ -564,10 +558,7 @@ func revertExposeState(db *dbInfo, dbName, phpBin, cwd, stateFile string) {
 			statements = append(statements, stmt)
 		}
 		query := strings.Join(statements, "; ")
-		cmd := exec.Command("docker", "exec", db.ContainerName,
-			"mysql", "-uroot", "-p"+docker.DefaultDBRootPassword,
-			dbName, "-e", query)
-		if err := cmd.Run(); err != nil {
+		if _, err := db.Query(dbName, query); err != nil {
 			fmt.Println(cli.Error("failed"))
 		} else {
 			fmt.Println(cli.Success("done"))

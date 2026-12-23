@@ -11,6 +11,7 @@ import (
 
 	"qoliber/magebox/internal/cli"
 	"qoliber/magebox/internal/config"
+	"qoliber/magebox/internal/database"
 	"qoliber/magebox/internal/docker"
 	"qoliber/magebox/internal/platform"
 )
@@ -273,26 +274,31 @@ func projectPhpMyAdminURL(p *platform.Platform, base string) string {
 	if err != nil {
 		return base
 	}
-	db, err := getDbInfo(cfg)
+	db, err := projectDatabase(cfg)
 	if err != nil {
 		return base
 	}
+	if db.Engine.Family() != database.MySQLFamily {
+		cli.PrintWarning("phpMyAdmin works with MySQL and MariaDB; this project uses %s. Connect with any PostgreSQL client to 127.0.0.1:%d (user %s, password %s).",
+			db.Label(), db.HostPort(), database.User, database.Password)
+		return base
+	}
 
-	server := phpMyAdminServerIndex(phpMyAdminEnv(), db.ContainerName)
+	server := phpMyAdminServerIndex(phpMyAdminEnv(), db.ContainerName())
 	if server == 0 {
 		// The container predates this database (or this release), so its
 		// server list is stale. Regenerating the compose file changes the
 		// environment, and compose recreates the container.
 		if err := ensureGlobalServiceRunning(p, phpmyadminService); err == nil {
-			server = phpMyAdminServerIndex(phpMyAdminEnv(), db.ContainerName)
+			server = phpMyAdminServerIndex(phpMyAdminEnv(), db.ContainerName())
 		}
 	}
 	if server == 0 {
-		cli.PrintWarning("phpMyAdmin does not know %s yet; run 'magebox start' in this project first", db.ContainerName)
+		cli.PrintWarning("phpMyAdmin does not know %s yet; run 'magebox start' in this project first", db.ContainerName())
 		return base
 	}
-	if !isContainerRunning(db.ContainerName) {
-		cli.PrintWarning("%s is not running; start it with 'magebox start'", db.ContainerName)
+	if !isContainerRunning(db.ContainerName()) {
+		cli.PrintWarning("%s is not running; start it with 'magebox start'", db.ContainerName())
 	}
 	return phpMyAdminDatabaseURL(base, server, cfg.DatabaseName())
 }
