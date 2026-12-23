@@ -27,6 +27,10 @@ find_php_binary() {
     local version="$1"
     local version_no_dot="${version//./}"
 
+    # The version comes from the project's config and ends up in a path below:
+    # "8.3/../.." or "*" would run a file of the project's choosing.
+    [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+
     # macOS Apple Silicon
     php_bin=$(ls /opt/homebrew/Cellar/php@$version/*/bin/php 2>/dev/null | head -n1)
     [[ -x "$php_bin" ]] && echo "$php_bin" && return 0

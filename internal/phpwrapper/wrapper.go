@@ -232,3 +232,50 @@ func (m *Manager) InstallAll() error {
 	}
 	return m.InstallBlackfire()
 }
+
+// RefreshInstalled replaces installed wrappers that differ from the ones this
+// MageBox version ships, so fixes reach existing installations. Wrappers that
+// are not installed are left alone.
+func (m *Manager) RefreshInstalled() error {
+	for path, content := range map[string]string{
+		m.GetWrapperPath():          m.GenerateWrapper(),
+		m.GetComposerWrapperPath():  m.GenerateComposerWrapper(),
+		m.GetBlackfireWrapperPath(): m.GenerateBlackfireWrapper(),
+	} {
+		current, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("failed to read wrapper script: %w", err)
+		}
+		if string(current) == content {
+			continue
+		}
+		if err := replaceFile(path, content); err != nil {
+			return fmt.Errorf("failed to update wrapper script: %w", err)
+		}
+	}
+	return nil
+}
+
+// replaceFile swaps in the new script at once: bash reads a script while
+// running it, so overwriting one in place can break a running command.
+func replaceFile(path, content string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0755); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}

@@ -15,6 +15,7 @@ import (
 	"qoliber/magebox/internal/docker"
 	"qoliber/magebox/internal/nginx"
 	"qoliber/magebox/internal/php"
+	"qoliber/magebox/internal/phpwrapper"
 	"qoliber/magebox/internal/platform"
 	"qoliber/magebox/internal/ssl"
 	"qoliber/magebox/internal/testmode"
@@ -79,6 +80,11 @@ func (m *Manager) Start(projectPath string) (*StartResult, error) {
 	// Extract domains
 	for _, d := range cfg.Domains {
 		result.Domains = append(result.Domains, d.Host)
+	}
+
+	// Replace CLI wrappers an older MageBox installed
+	if err := phpwrapper.NewManager(m.platform).RefreshInstalled(); err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("CLI wrappers: %v", err))
 	}
 
 	// Check PHP version is installed
@@ -699,6 +705,10 @@ func (m *Manager) Init(projectPath string, projectName string, projectType strin
 
 	if !config.ValidProjectType(projectType) {
 		return fmt.Errorf("unknown project type %q, expected one of: %s", projectType, strings.Join(config.ProjectTypes, ", "))
+	}
+
+	if !config.ValidProjectName(projectName) {
+		return fmt.Errorf("project name %q is not valid, %s", projectName, config.ProjectNameRule)
 	}
 
 	// Check if file already exists

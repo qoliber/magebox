@@ -68,16 +68,32 @@ find_php_binary() {
     local php_bin=""
     local version_no_dot="${version//./}"
 
+    # The version comes from the project's config and ends up in a path below:
+    # "8.3/../.." or "*" would run a file of the project's choosing.
+    [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+
     # macOS: Use Cellar path directly (more reliable than opt symlinks)
-    # Apple Silicon
+    # Apple Silicon — versioned formula (php@8.3, php@8.2, etc.)
     php_bin=$(ls /opt/homebrew/Cellar/php@$version/*/bin/php 2>/dev/null | head -n1)
     if [[ -x "$php_bin" ]]; then
         echo "$php_bin"
         return 0
     fi
+    # Apple Silicon — unversioned formula (brew install php → current default)
+    php_bin=$(ls /opt/homebrew/Cellar/php/$version.*/bin/php 2>/dev/null | head -n1)
+    if [[ -x "$php_bin" ]]; then
+        echo "$php_bin"
+        return 0
+    fi
 
-    # Intel Mac
+    # Intel Mac — versioned formula
     php_bin=$(ls /usr/local/Cellar/php@$version/*/bin/php 2>/dev/null | head -n1)
+    if [[ -x "$php_bin" ]]; then
+        echo "$php_bin"
+        return 0
+    fi
+    # Intel Mac — unversioned formula
+    php_bin=$(ls /usr/local/Cellar/php/$version.*/bin/php 2>/dev/null | head -n1)
     if [[ -x "$php_bin" ]]; then
         echo "$php_bin"
         return 0

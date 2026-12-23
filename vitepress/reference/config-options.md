@@ -10,6 +10,8 @@ Complete reference for all configuration options.
 
 Project identifier used for database name, container naming, and configuration files.
 
+May contain letters, digits, dots, hyphens and underscores, and must start with a letter, digit or underscore. MageBox rejects any other name when it loads the configuration.
+
 ```yaml
 name: mystore
 ```
@@ -83,6 +85,8 @@ php: "8.2"
 ```
 
 **Supported values:** `"8.1"`, `"8.2"`, `"8.3"`, `"8.4"`
+
+MageBox rejects a value that is not a version number.
 
 ---
 

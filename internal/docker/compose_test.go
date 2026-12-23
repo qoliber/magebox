@@ -252,7 +252,7 @@ func TestComposeService_MySQL(t *testing.T) {
 	if svc.Image != "mysql:8.0" {
 		t.Errorf("Image = %v, want mysql:8.0", svc.Image)
 	}
-	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "33080:3306") {
+	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "127.0.0.1:33080:3306") {
 		t.Errorf("Ports = %v, want 33080:3306", svc.Ports)
 	}
 	if svc.Environment["MYSQL_ROOT_PASSWORD"] != DefaultDBRootPassword {
@@ -274,10 +274,10 @@ func TestComposeService_MySQL_WithStandardPort(t *testing.T) {
 	if len(svc.Ports) != 2 {
 		t.Fatalf("Ports = %v, want 2 port mappings (version-specific + standard)", svc.Ports)
 	}
-	if !strings.Contains(svc.Ports[0], "33080:3306") {
+	if !strings.Contains(svc.Ports[0], "127.0.0.1:33080:3306") {
 		t.Errorf("Ports[0] = %v, want 33080:3306", svc.Ports[0])
 	}
-	if !strings.Contains(svc.Ports[1], "3306:3306") {
+	if !strings.Contains(svc.Ports[1], "127.0.0.1:3306:3306") {
 		t.Errorf("Ports[1] = %v, want 3306:3306", svc.Ports[1])
 	}
 }
@@ -356,8 +356,8 @@ func TestComposeService_Redis(t *testing.T) {
 	if !strings.Contains(svc.Image, "redis") {
 		t.Errorf("Image = %v, should contain redis", svc.Image)
 	}
-	if len(svc.Ports) != 1 || svc.Ports[0] != "6379:6379" {
-		t.Errorf("Ports = %v, want [6379:6379]", svc.Ports)
+	if len(svc.Ports) != 1 || svc.Ports[0] != "127.0.0.1:6379:6379" {
+		t.Errorf("Ports = %v, want [127.0.0.1:6379:6379]", svc.Ports)
 	}
 }
 
@@ -377,8 +377,8 @@ func TestComposeService_OpenSearch(t *testing.T) {
 	if svc.ContainerName != "magebox-opensearch" {
 		t.Errorf("ContainerName = %v, want magebox-opensearch", svc.ContainerName)
 	}
-	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "9200:9200") {
-		t.Errorf("Ports = %v, want [9200:9200]", svc.Ports)
+	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "127.0.0.1:9200:9200") {
+		t.Errorf("Ports = %v, want [127.0.0.1:9200:9200]", svc.Ports)
 	}
 	if svc.Environment["DISABLE_SECURITY_PLUGIN"] != "true" {
 		t.Error("DISABLE_SECURITY_PLUGIN should be true")
@@ -404,8 +404,8 @@ func TestComposeService_OpenSearch_FixedPortAndVolumes(t *testing.T) {
 	svc := g.getOpenSearchService(svcCfg)
 
 	// The single shared container always exposes the fixed standard port.
-	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "9200:9200") {
-		t.Errorf("Ports = %v, want [9200:9200]", svc.Ports)
+	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "127.0.0.1:9200:9200") {
+		t.Errorf("Ports = %v, want [127.0.0.1:9200:9200]", svc.Ports)
 	}
 	// Volumes are unversioned so all projects share the same data.
 	wantVolumes := []string{
@@ -433,8 +433,8 @@ func TestComposeService_Elasticsearch_FixedPortAndVolumes(t *testing.T) {
 	svc := g.getElasticsearchService(svcCfg)
 
 	// Elasticsearch uses a distinct fixed port so it can coexist with OpenSearch.
-	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "9500:9200") {
-		t.Errorf("Ports = %v, want [9500:9200]", svc.Ports)
+	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "127.0.0.1:9500:9200") {
+		t.Errorf("Ports = %v, want [127.0.0.1:9500:9200]", svc.Ports)
 	}
 	if svc.ContainerName != "magebox-elasticsearch" {
 		t.Errorf("ContainerName = %v, want magebox-elasticsearch", svc.ContainerName)
@@ -584,8 +584,8 @@ func TestComposeService_Elasticsearch_MajorVersionResolvesImageAndPort(t *testin
 	if svc.Image != "elasticsearch:7.17.28" {
 		t.Errorf("Image = %v, want elasticsearch:7.17.28", svc.Image)
 	}
-	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "9500:9200") {
-		t.Errorf("Ports = %v, want [9500:9200]", svc.Ports)
+	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "127.0.0.1:9500:9200") {
+		t.Errorf("Ports = %v, want [127.0.0.1:9500:9200]", svc.Ports)
 	}
 	if svc.ContainerName != "magebox-elasticsearch" {
 		t.Errorf("ContainerName = %v, want magebox-elasticsearch", svc.ContainerName)
@@ -633,8 +633,8 @@ func TestComposeService_OpenSearch_MajorVersionResolvesImageAndPort(t *testing.T
 	if svc.Image != "opensearchproject/opensearch:2.19.2" {
 		t.Errorf("Image = %v, want opensearchproject/opensearch:2.19.2", svc.Image)
 	}
-	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "9200:9200") {
-		t.Errorf("Ports = %v, want [9200:9200]", svc.Ports)
+	if len(svc.Ports) != 1 || !strings.Contains(svc.Ports[0], "127.0.0.1:9200:9200") {
+		t.Errorf("Ports = %v, want [127.0.0.1:9200:9200]", svc.Ports)
 	}
 	if svc.ContainerName != "magebox-opensearch" {
 		t.Errorf("ContainerName = %v, want magebox-opensearch", svc.ContainerName)
@@ -701,8 +701,8 @@ func TestComposeService_Valkey(t *testing.T) {
 	if svc.ContainerName != "magebox-valkey" {
 		t.Errorf("ContainerName = %v, want magebox-valkey", svc.ContainerName)
 	}
-	if len(svc.Ports) != 1 || svc.Ports[0] != "6379:6379" {
-		t.Errorf("Ports = %v, want [6379:6379]", svc.Ports)
+	if len(svc.Ports) != 1 || svc.Ports[0] != "127.0.0.1:6379:6379" {
+		t.Errorf("Ports = %v, want [127.0.0.1:6379:6379]", svc.Ports)
 	}
 	if svc.HealthCheck == nil {
 		t.Error("HealthCheck should not be nil")
@@ -830,8 +830,8 @@ func TestComposeService_PhpMyAdmin(t *testing.T) {
 	if svc.ContainerName != "magebox-phpmyadmin" {
 		t.Errorf("ContainerName = %v, want magebox-phpmyadmin", svc.ContainerName)
 	}
-	if len(svc.Ports) != 1 || svc.Ports[0] != "8036:80" {
-		t.Errorf("Ports = %v, want [8036:80]", svc.Ports)
+	if len(svc.Ports) != 1 || svc.Ports[0] != "127.0.0.1:8036:80" {
+		t.Errorf("Ports = %v, want [127.0.0.1:8036:80]", svc.Ports)
 	}
 	if svc.Environment["PMA_ARBITRARY"] != "1" {
 		t.Error("PMA_ARBITRARY should be 1")
@@ -870,8 +870,8 @@ func TestComposeService_PhpMyAdmin_CustomPort(t *testing.T) {
 
 	svc := g.getPhpMyAdminService([]string{"magebox-mysql-8.0"}, 9090)
 
-	if len(svc.Ports) != 1 || svc.Ports[0] != "9090:80" {
-		t.Errorf("Ports = %v, want [9090:80]", svc.Ports)
+	if len(svc.Ports) != 1 || svc.Ports[0] != "127.0.0.1:9090:80" {
+		t.Errorf("Ports = %v, want [127.0.0.1:9090:80]", svc.Ports)
 	}
 }
 
@@ -1254,8 +1254,8 @@ func TestGenerateGlobalServices_SharedSearchContainer(t *testing.T) {
 	if !ok {
 		t.Fatal("compose should contain a single 'opensearch' service")
 	}
-	if len(os.Ports) != 1 || !strings.Contains(os.Ports[0], "9200:9200") {
-		t.Errorf("opensearch Ports = %v, want [9200:9200]", os.Ports)
+	if len(os.Ports) != 1 || !strings.Contains(os.Ports[0], "127.0.0.1:9200:9200") {
+		t.Errorf("opensearch Ports = %v, want [127.0.0.1:9200:9200]", os.Ports)
 	}
 	// Highest requested version wins (no global default configured in test).
 	if !strings.Contains(os.Image, "opensearch:3") {
@@ -1265,8 +1265,8 @@ func TestGenerateGlobalServices_SharedSearchContainer(t *testing.T) {
 	if !ok {
 		t.Fatal("compose should contain a single 'elasticsearch' service")
 	}
-	if len(es.Ports) != 1 || !strings.Contains(es.Ports[0], "9500:9200") {
-		t.Errorf("elasticsearch Ports = %v, want [9500:9200]", es.Ports)
+	if len(es.Ports) != 1 || !strings.Contains(es.Ports[0], "127.0.0.1:9500:9200") {
+		t.Errorf("elasticsearch Ports = %v, want [127.0.0.1:9500:9200]", es.Ports)
 	}
 }
 
@@ -1383,34 +1383,34 @@ func TestComposeGenerator_StandardDatabasePorts(t *testing.T) {
 		{
 			name:     "mysql default gets 3306",
 			projects: []*config.Config{dbProject("a", "mysql", "8.0", ""), dbProject("b", "mysql", "8.4", "")},
-			want:     map[string][]string{"mysql80": {"33080:3306", "3306:3306"}, "mysql84": {"33084:3306"}},
+			want:     map[string][]string{"mysql80": {"127.0.0.1:33080:3306", "127.0.0.1:3306:3306"}, "mysql84": {"127.0.0.1:33084:3306"}},
 		},
 		{
 			name:     "mariadb default waits while any mysql runs",
 			global:   "default_services:\n  mysql: \"8.0\"\n  mariadb: \"10.6\"\n",
 			projects: []*config.Config{dbProject("a", "mysql", "8.4", ""), dbProject("b", "mariadb", "10.6", "")},
-			want:     map[string][]string{"mysql84": {"33084:3306"}, "mariadb106": {"33106:3306"}},
+			want:     map[string][]string{"mysql84": {"127.0.0.1:33084:3306"}, "mariadb106": {"127.0.0.1:33106:3306"}},
 		},
 		{
 			name:     "mariadb default gets 3306 without mysql",
 			global:   "default_services:\n  mariadb: \"10.6\"\n",
 			projects: []*config.Config{dbProject("b", "mariadb", "10.6", "")},
-			want:     map[string][]string{"mariadb106": {"33106:3306", "3306:3306"}},
+			want:     map[string][]string{"mariadb106": {"127.0.0.1:33106:3306", "127.0.0.1:3306:3306"}},
 		},
 		{
 			name:     "postgres default gets 5432 next to mysql's 3306",
 			global:   "default_services:\n  mysql: \"8.0\"\n  postgres: \"18\"\n",
 			projects: []*config.Config{dbProject("a", "mysql", "8.0", ""), dbProject("p", "postgres", "18", ""), dbProject("q", "postgres", "17", "")},
 			want: map[string][]string{
-				"mysql80":    {"33080:3306", "3306:3306"},
-				"postgres18": {"54318:5432", "5432:5432"},
-				"postgres17": {"54317:5432"},
+				"mysql80":    {"127.0.0.1:33080:3306", "127.0.0.1:3306:3306"},
+				"postgres18": {"127.0.0.1:54318:5432", "127.0.0.1:5432:5432"},
+				"postgres17": {"127.0.0.1:54317:5432"},
 			},
 		},
 		{
 			name:     "postgres without a default gets no standard port",
 			projects: []*config.Config{dbProject("p", "postgres", "18", "")},
-			want:     map[string][]string{"postgres18": {"54318:5432"}},
+			want:     map[string][]string{"postgres18": {"127.0.0.1:54318:5432"}},
 		},
 	}
 	for _, tt := range tests {
@@ -1505,10 +1505,10 @@ func TestComposeGenerator_GenerateDefaultServices_Postgres(t *testing.T) {
 	if err := yaml.Unmarshal(content, &compose); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(compose.Services["mysql80"].Ports, ","); got != "33080:3306,3306:3306" {
+	if got := strings.Join(compose.Services["mysql80"].Ports, ","); got != "127.0.0.1:33080:3306,127.0.0.1:3306:3306" {
 		t.Errorf("mysql80 ports = %s", got)
 	}
-	if got := strings.Join(compose.Services["postgres18"].Ports, ","); got != "54318:5432,5432:5432" {
+	if got := strings.Join(compose.Services["postgres18"].Ports, ","); got != "127.0.0.1:54318:5432,127.0.0.1:5432:5432" {
 		t.Errorf("postgres18 ports = %s", got)
 	}
 }

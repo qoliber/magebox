@@ -55,7 +55,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 	if len(args) > 0 {
 		projectName = args[0]
 	} else {
-		projectName = filepath.Base(cwd)
+		projectName = config.ProjectNameFrom(filepath.Base(cwd))
 		fmt.Printf("Project name [%s]: ", cli.Highlight(projectName))
 		input, _ := reader.ReadString('\n')
 		input = strings.TrimSpace(input)
@@ -66,6 +66,9 @@ func runInit(cmd *cobra.Command, args []string) error {
 
 	// Replace slashes with dots in project name
 	projectName = strings.ReplaceAll(projectName, "/", ".")
+	if !config.ValidProjectName(projectName) {
+		return fmt.Errorf("project name %q is not valid, %s", projectName, config.ProjectNameRule)
+	}
 
 	// Prompt for PHP version. Prefer a version declared in composer.json
 	// (config.platform.php, then require.php) over the global default.

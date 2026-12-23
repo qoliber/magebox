@@ -45,6 +45,8 @@ Bootstrap also adds `~/.magebox/bin` to your PATH automatically. After bootstrap
 source ~/.zshrc  # or source ~/.bashrc
 ```
 
+After a MageBox upgrade, `magebox start` replaces outdated `php`, `composer` and `blackfire` wrappers.
+
 ::: warning Important
 Make sure the MageBox bin directory is **first** in your PATH, before any other PHP installations.
 :::

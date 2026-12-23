@@ -28,6 +28,21 @@ Reference for all service ports used by MageBox.
 | Portainer | 9000 | HTTP | Docker UI |
 | Elasticvue | 8090 | HTTP | Search UI |
 
+### Only Reachable From This Machine
+
+Docker services are published on `127.0.0.1`, so other devices on your network cannot connect to them. They use well-known passwords or none at all, and Docker bypasses the firewall on Linux.
+
+To reach a service from another machine, for example when MageBox runs in a VM, use an SSH tunnel:
+
+```bash
+# MySQL 8.0 on the MageBox machine, available on local port 33080
+ssh -L 33080:127.0.0.1:33080 user@magebox-machine
+```
+
+Containers in the `magebox` Docker network reach the services by container name, such as `magebox-mysql-8.0:3306`. On Linux, containers outside that network can no longer use `host.docker.internal` with these ports; connect them to the `magebox` network instead.
+
+Containers created by an older MageBox version keep their old port binding until `magebox start` in a project that uses them, or `magebox global start`, recreates them. The data is kept.
+
 ## Database Ports
 
 ### Port Naming Convention
