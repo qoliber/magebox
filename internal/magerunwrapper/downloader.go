@@ -4,55 +4,101 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
 const (
-	githubReleasesURL = "https://api.github.com/repos/netz98/n98-magerun2/releases/latest"
+	githubReleasesURL = "https://api.github.com/repos/netz98/n98-magerun2/releases?per_page=30"
+	composerJSONBase  = "https://raw.githubusercontent.com/netz98/n98-magerun2/%s/composer.json"
 	pharDownloadBase  = "https://github.com/netz98/n98-magerun2/releases/download/%s/n98-magerun2.phar"
 	pharSHA256Base    = "https://github.com/netz98/n98-magerun2/releases/download/%s/n98-magerun2.phar.sha256"
 )
 
 type githubRelease struct {
-	TagName string `json:"tag_name"`
+	TagName    string `json:"tag_name"`
+	Draft      bool   `json:"draft"`
+	Prerelease bool   `json:"prerelease"`
 }
 
-func fetchLatestVersion(client *http.Client) (string, error) {
-	req, err := http.NewRequest("GET", githubReleasesURL, nil)
+// fetchReleases returns the stable release versions published on GitHub,
+// newest first.
+func fetchReleases(client *http.Client, url string) ([]string, error) {
+	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
 	req.Header.Set("User-Agent", "MageBox")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("GitHub API request failed: %w", err)
+		return nil, fmt.Errorf("GitHub API request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub API returned status %d", resp.StatusCode)
+		return nil, fmt.Errorf("GitHub API returned status %d", resp.StatusCode)
 	}
 
-	var rel githubRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return "", fmt.Errorf("failed to parse GitHub response: %w", err)
+	var releases []githubRelease
+	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
+		return nil, fmt.Errorf("failed to parse GitHub response: %w", err)
 	}
 
-	return strings.TrimPrefix(rel.TagName, "v"), nil
+	var versions []string
+	for _, r := range releases {
+		if r.Draft || r.Prerelease || r.TagName == "" {
+			continue
+		}
+		versions = append(versions, strings.TrimPrefix(r.TagName, "v"))
+	}
+	sort.SliceStable(versions, func(i, j int) bool {
+		return compareVersions(versions[i], versions[j]) > 0
+	})
+	return versions, nil
+}
+
+// errNoComposerJSON means a release has no readable composer.json, so its PHP
+// requirement is unknown and the release is skipped.
+var errNoComposerJSON = errors.New("release has no composer.json")
+
+// fetchMinPHP returns the minimum PHP minor version required by the release
+// tagged version, read from its composer.json ("" when it cannot be determined).
+func fetchMinPHP(client *http.Client, urlPattern, version string) (string, error) {
+	resp, err := client.Get(fmt.Sprintf(urlPattern, version))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return "", errNoComposerJSON
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("composer.json for v%s returned HTTP %d", version, resp.StatusCode)
+	}
+
+	var composer struct {
+		Require map[string]string `json:"require"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&composer); err != nil {
+		return "", fmt.Errorf("failed to parse composer.json for v%s: %w", version, err)
+	}
+	return parseMinPHP(composer.Require["php"]), nil
 }
 
 // verifyPharChecksum downloads the published SHA256 checksum and verifies the
 // phar at pharPath. Returns nil if the checksum file is unavailable (graceful
 // degradation) or if the hash matches.
-func verifyPharChecksum(client *http.Client, pharPath, version string) error {
-	url := fmt.Sprintf(pharSHA256Base, version)
+func verifyPharChecksum(client *http.Client, urlPattern, pharPath, version string) error {
+	url := fmt.Sprintf(urlPattern, version)
 	resp, err := client.Get(url)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
