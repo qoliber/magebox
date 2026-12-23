@@ -515,15 +515,22 @@ func parseMemoryToBytes(s string) int64 {
 	return int64(n * float64(mult))
 }
 
+// publish returns the compose port mapping of a container port on the host's
+// loopback address. The services use well-known passwords or none at all, and
+// Docker bypasses the host's firewall for ports published on every interface.
+func publish(hostPort, containerPort int) string {
+	return fmt.Sprintf("127.0.0.1:%d:%d", hostPort, containerPort)
+}
+
 // getDatabaseService returns the compose service for one database instance.
 // addStandardPort also publishes the engine's standard port (3306, 5432).
 func (g *ComposeGenerator) getDatabaseService(inst database.Instance, memory string, addStandardPort bool) ComposeService {
 	c := inst.Engine.Container(inst.Version, memory)
 	containerPort := inst.Engine.ContainerPort()
 
-	ports := []string{fmt.Sprintf("%d:%d", inst.HostPort(), containerPort)}
+	ports := []string{publish(inst.HostPort(), containerPort)}
 	if std := inst.Engine.StandardPort(); addStandardPort && inst.HostPort() != std {
-		ports = append(ports, fmt.Sprintf("%d:%d", std, containerPort))
+		ports = append(ports, publish(std, containerPort))
 	}
 
 	volumes := []string{inst.VolumeName() + ":" + c.DataPath}
@@ -557,7 +564,7 @@ func (g *ComposeGenerator) getRedisService() ComposeService {
 	return ComposeService{
 		ContainerName: "magebox-redis",
 		Image:         "redis:7-alpine",
-		Ports:         []string{"6379:6379"},
+		Ports:         []string{publish(6379, 6379)},
 		Networks:      []string{"magebox"},
 		Restart:       "unless-stopped",
 		HealthCheck: &HealthCheck{
@@ -575,7 +582,7 @@ func (g *ComposeGenerator) getValkeyService() ComposeService {
 	return ComposeService{
 		ContainerName: "magebox-valkey",
 		Image:         "valkey/valkey:8-alpine",
-		Ports:         []string{"6379:6379"},
+		Ports:         []string{publish(6379, 6379)},
 		Networks:      []string{"magebox"},
 		Restart:       "unless-stopped",
 		HealthCheck: &HealthCheck{
@@ -603,7 +610,7 @@ func (g *ComposeGenerator) getOpenSearchService(svcCfg *config.ServiceConfig) Co
 	return ComposeService{
 		ContainerName: "magebox-opensearch",
 		Image:         fmt.Sprintf("opensearchproject/opensearch:%s", imageVersion),
-		Ports:         []string{fmt.Sprintf("%d:9200", StandardSearchPort)},
+		Ports:         []string{publish(StandardSearchPort, 9200)},
 		Environment: map[string]string{
 			"discovery.type":                                    "single-node",
 			"DISABLE_SECURITY_PLUGIN":                           "true",
@@ -637,7 +644,7 @@ func (g *ComposeGenerator) getElasticsearchService(svcCfg *config.ServiceConfig)
 	return ComposeService{
 		ContainerName: "magebox-elasticsearch",
 		Image:         fmt.Sprintf("elasticsearch:%s", imageVersion),
-		Ports:         []string{fmt.Sprintf("%d:9200", StandardElasticsearchPort)},
+		Ports:         []string{publish(StandardElasticsearchPort, 9200)},
 		Environment: map[string]string{
 			"discovery.type":         "single-node",
 			"xpack.security.enabled": "false",
@@ -659,8 +666,8 @@ func (g *ComposeGenerator) getRabbitMQService() ComposeService {
 		ContainerName: "magebox-rabbitmq",
 		Image:         "rabbitmq:3-management-alpine",
 		Ports: []string{
-			"5672:5672",
-			"15672:15672",
+			publish(5672, 5672),
+			publish(15672, 15672),
 		},
 		Environment: map[string]string{
 			"RABBITMQ_DEFAULT_USER": DefaultRabbitMQUser,
@@ -680,8 +687,8 @@ func (g *ComposeGenerator) getMailpitService() ComposeService {
 		ContainerName: "magebox-mailpit",
 		Image:         "axllent/mailpit:latest",
 		Ports: []string{
-			"1025:1025",
-			"8025:8025",
+			publish(1025, 1025),
+			publish(8025, 8025),
 		},
 		Networks: []string{"magebox"},
 		Restart:  "unless-stopped",
@@ -694,8 +701,8 @@ func (g *ComposeGenerator) getPortainerService() ComposeService {
 		ContainerName: "magebox-portainer",
 		Image:         "portainer/portainer-ce:latest",
 		Ports: []string{
-			"9000:9000",
-			"9443:9443",
+			publish(9000, 9000),
+			publish(9443, 9443),
 		},
 		Volumes: []string{
 			"/var/run/docker.sock:/var/run/docker.sock",
@@ -711,7 +718,7 @@ func (g *ComposeGenerator) getElasticvueService() ComposeService {
 	return ComposeService{
 		ContainerName: "magebox-elasticvue",
 		Image:         "cars10/elasticvue:latest",
-		Ports:         []string{"8090:8080"},
+		Ports:         []string{publish(8090, 8080)},
 		Networks:      []string{"magebox"},
 		Restart:       "unless-stopped",
 	}
@@ -739,7 +746,7 @@ func (g *ComposeGenerator) getPhpMyAdminService(dbHosts []string, port int) Comp
 	return ComposeService{
 		ContainerName: "magebox-phpmyadmin",
 		Image:         "phpmyadmin:latest",
-		Ports:         []string{fmt.Sprintf("%d:80", port)},
+		Ports:         []string{publish(port, 80)},
 		Environment:   env,
 		Networks:      []string{"magebox"},
 		Restart:       "unless-stopped",
@@ -778,8 +785,8 @@ func (g *ComposeGenerator) getVarnishService(svcCfg *config.ServiceConfig) Compo
 		ContainerName: "magebox-varnish",
 		Image:         fmt.Sprintf("varnish:%s", version),
 		Ports: []string{
-			"6081:80",
-			"6082:6082",
+			publish(6081, 80),
+			publish(6082, 6082),
 		},
 		Environment: map[string]string{
 			"VARNISH_SIZE": memory,

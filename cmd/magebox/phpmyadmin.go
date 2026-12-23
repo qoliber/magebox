@@ -28,7 +28,7 @@ func getPhpMyAdminURL() string {
 	portCmd := exec.Command("docker", "port", phpmyadminContainer, "80")
 	output, err := portCmd.Output()
 	if err == nil {
-		// Output format: "0.0.0.0:8036" or "[::]:8036"
+		// Output format: "127.0.0.1:8036"
 		parts := strings.TrimSpace(string(output))
 		// Handle multiple lines (IPv4 + IPv6)
 		for _, line := range strings.Split(parts, "\n") {

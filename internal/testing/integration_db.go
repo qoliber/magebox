@@ -126,7 +126,7 @@ func (m *IntegrationDBManager) StartContainer(version string, useTmpfs bool) err
 	args := []string{
 		"run", "-d",
 		"--name", containerName,
-		"-p", fmt.Sprintf("%d:3306", m.GetDBPort()),
+		"-p", fmt.Sprintf("127.0.0.1:%d:3306", m.GetDBPort()),
 		"-e", fmt.Sprintf("MYSQL_ROOT_PASSWORD=%s", m.GetDBPass()),
 		"-e", fmt.Sprintf("MYSQL_DATABASE=%s", m.GetDBName()),
 	}
