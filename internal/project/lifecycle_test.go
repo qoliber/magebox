@@ -3,6 +3,7 @@ package project
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -321,7 +322,7 @@ func TestStartResult(t *testing.T) {
 		ProjectPath: "/path/to/project",
 		PHPVersion:  "8.2",
 		Domains:     []string{"mystore.test"},
-		Services:    []string{"PHP-FPM 8.2", "Nginx", "MySQL 8.0"},
+		Services:    []ServiceStatus{{Name: "PHP-FPM 8.2"}, {Name: "Nginx"}, {Name: "MySQL 8.0"}},
 		Errors:      make([]error, 0),
 		Warnings:    make([]string, 0),
 	}
@@ -395,88 +396,110 @@ func TestPHPNotInstalledError(t *testing.T) {
 	}
 }
 
-func TestManager_getStartedServices(t *testing.T) {
-	m, tmpDir := setupTestManager(t)
-
-	projectPath := filepath.Join(tmpDir, "myproject")
-	if err := os.MkdirAll(projectPath, 0755); err != nil {
-		t.Fatalf("failed to create project dir: %v", err)
+func TestDockerServiceStatuses(t *testing.T) {
+	tests := []struct {
+		name     string
+		services string
+		running  []string
+		want     []ServiceStatus
+	}{
+		{
+			name:     "only running containers count as running",
+			services: "  mysql: \"8.0\"\n  redis: true\n  opensearch: \"2.19.4\"\n",
+			running:  []string{"mysql80", "mailpit", "mariadb114"},
+			want: []ServiceStatus{
+				{Name: "MySQL 8.0", IsRunning: true},
+				{Name: "Redis"},
+				{Name: "OpenSearch 2.19.4"},
+				{Name: "Mailpit", IsRunning: true},
+			},
+		},
+		{
+			name:     "nothing runs without Docker",
+			services: "  mysql: \"8.0\"\n",
+			want:     []ServiceStatus{{Name: "MySQL 8.0"}, {Name: "Mailpit"}},
+		},
+		{
+			name:     "Valkey is listed",
+			services: "  mysql: \"8.0\"\n  valkey: true\n",
+			running:  []string{"mysql80", "valkey", "mailpit"},
+			want: []ServiceStatus{
+				{Name: "MySQL 8.0", IsRunning: true},
+				{Name: "Valkey", IsRunning: true},
+				{Name: "Mailpit", IsRunning: true},
+			},
+		},
 	}
-
-	// Create a .magebox file
-	configContent := `name: mystore
-domains:
-  - host: mystore.test
-php: "8.2"
-services:
-  mysql: "8.0"
-  redis: true
-  opensearch: "2.19.4"
-`
-	if err := os.WriteFile(filepath.Join(projectPath, config.ConfigFileName), []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write config: %v", err)
-	}
-
-	cfg, _, err := m.ValidateConfig(projectPath)
-	if err != nil {
-		t.Fatalf("ValidateConfig failed: %v", err)
-	}
-
-	services := m.getStartedServices(cfg)
-
-	// Should include PHP-FPM, Nginx, MySQL, Redis, OpenSearch, Mailpit (always enabled)
-	expectedServices := []string{"PHP-FPM", "Nginx", "MySQL", "Redis", "OpenSearch", "Mailpit"}
-	for _, expected := range expectedServices {
-		found := false
-		for _, svc := range services {
-			if strings.Contains(svc, expected) {
-				found = true
-				break
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			content := "name: mystore\ndomains:\n  - host: mystore.test\nphp: \"8.2\"\nservices:\n" + tt.services
+			if err := os.WriteFile(filepath.Join(dir, config.ConfigFileName), []byte(content), 0644); err != nil {
+				t.Fatal(err)
 			}
-		}
-		if !found {
-			t.Errorf("Services should include %s", expected)
-		}
+			cfg, err := config.LoadFromPath(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := dockerServiceStatuses(cfg, tt.running); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("dockerServiceStatuses() = %+v, want %+v", got, tt.want)
+			}
+		})
 	}
 }
 
-func TestManager_getStartedServicesAlwaysIncludesMailpit(t *testing.T) {
-	m, tmpDir := setupTestManager(t)
-
-	projectPath := filepath.Join(tmpDir, "myproject")
-	if err := os.MkdirAll(projectPath, 0755); err != nil {
-		t.Fatalf("failed to create project dir: %v", err)
+// startDocker must report a missing daemon once, and a container that stopped,
+// instead of listing configured services as running.
+func TestManager_startDocker(t *testing.T) {
+	tests := []struct {
+		name        string
+		script      string // fake docker CLI
+		wantError   string
+		wantRunning []string
+	}{
+		{
+			name:      "daemon unreachable",
+			script:    "echo 'Cannot connect to the Docker daemon' >&2; exit 1",
+			wantError: "tcp://192.0.2.1:2375 is not reachable",
+		},
+		{
+			name:        "container stopped after start",
+			script:      `case "$*" in *"--services"*) echo mailpit;; esac; exit 0`,
+			wantError:   "Redis stopped right after it was started",
+			wantRunning: []string{"Mailpit"},
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\n"+tt.script+"\n"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":/usr/bin:/bin")
+			t.Setenv("DOCKER_HOST", "tcp://192.0.2.1:2375") // remote: never started
+			t.Setenv("MAGEBOX_TEST_MODE", "")
 
-	// Create a minimal .magebox file without mailpit explicitly configured
-	configContent := `name: mystore
-domains:
-  - host: mystore.test
-php: "8.2"
-services:
-  mysql: "8.0"
-`
-	if err := os.WriteFile(filepath.Join(projectPath, config.ConfigFileName), []byte(configContent), 0644); err != nil {
-		t.Fatalf("failed to write config: %v", err)
-	}
+			m, _ := setupTestManager(t)
+			cfg := &config.Config{Name: "mystore", PHP: "8.2"}
+			cfg.Services.Redis = &config.ServiceConfig{Enabled: true}
 
-	cfg, _, err := m.ValidateConfig(projectPath)
-	if err != nil {
-		t.Fatalf("ValidateConfig failed: %v", err)
-	}
-
-	services := m.getStartedServices(cfg)
-
-	// Mailpit should always be included for local dev safety
-	found := false
-	for _, svc := range services {
-		if strings.Contains(svc, "Mailpit") {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Error("Services should always include Mailpit for local dev safety")
+			result := &StartResult{}
+			var running []string
+			for _, svc := range m.startDocker(cfg, result) {
+				if svc.IsRunning {
+					running = append(running, svc.Name)
+				}
+			}
+			if !reflect.DeepEqual(running, tt.wantRunning) {
+				t.Errorf("running = %v, want %v", running, tt.wantRunning)
+			}
+			if len(result.Errors) != 1 || !strings.Contains(result.Errors[0].Error(), tt.wantError) {
+				t.Errorf("Errors = %v, want one containing %q", result.Errors, tt.wantError)
+			}
+			if len(result.Warnings) != 0 {
+				t.Errorf("Warnings = %v, want none", result.Warnings)
+			}
+		})
 	}
 }
 
@@ -533,7 +556,7 @@ func TestManager_InitDatabaseEngine(t *testing.T) {
 	}
 }
 
-func TestProjectComposeServiceNames_Database(t *testing.T) {
+func TestProjectComposeServices_Database(t *testing.T) {
 	tests := []struct {
 		services config.Services
 		want     string
@@ -543,9 +566,9 @@ func TestProjectComposeServiceNames_Database(t *testing.T) {
 		{config.Services{Postgres: &config.ServiceConfig{Enabled: true, Version: "18"}}, "postgres18"},
 	}
 	for _, tt := range tests {
-		names := projectComposeServiceNames(&config.Config{Services: tt.services})
-		if len(names) == 0 || names[0] != tt.want {
-			t.Errorf("projectComposeServiceNames() = %v, want %s first", names, tt.want)
+		services := projectComposeServices(&config.Config{Services: tt.services})
+		if len(services) == 0 || services[0].name != tt.want {
+			t.Errorf("projectComposeServices() = %v, want %s first", services, tt.want)
 		}
 	}
 }

@@ -43,11 +43,13 @@ Example debug output:
 Error: Cannot connect to the Docker daemon
 ```
 
+`magebox start` starts Docker itself when it is not running, using the provider your active Docker context points at. If that fails, MageBox reports why; start Docker by hand:
+
 **Solution:**
 
 ```bash
 # macOS
-open -a Docker
+open -a OrbStack   # or: open -a Docker, colima start
 
 # Linux
 sudo systemctl start docker

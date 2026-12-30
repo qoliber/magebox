@@ -440,9 +440,11 @@ Services running after bootstrap:
 
 ### Docker not running
 
+Bootstrap starts Docker when it is installed but not running. If that fails, start it by hand:
+
 ```bash
 # macOS
-open -a Docker
+open -a OrbStack   # or: open -a Docker, colima start
 
 # Linux
 sudo systemctl start docker

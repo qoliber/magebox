@@ -186,8 +186,10 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 			errors = append(errors, "Docker socket is not accessible for this user")
 		case bootstrap.DockerNotRunning:
 			verbose.Debug("Docker daemon is not running")
-			cli.PrintWarning("Docker is installed but not running. Please start Docker.")
-			errors = append(errors, "Docker daemon is not running")
+			if err := docker.NewDaemon().Ensure(); err != nil {
+				cli.PrintWarning("%v", err)
+				errors = append(errors, "Docker daemon is not running")
+			}
 		case bootstrap.DockerUnknownFailure:
 			verbose.Debug("Docker did not answer")
 			cli.PrintWarning("Docker did not answer. %s", issue.Advice())

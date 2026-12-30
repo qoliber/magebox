@@ -110,9 +110,7 @@ func startProject(mgr *project.Manager, projectPath string, verbose bool) error 
 		fmt.Println()
 
 		fmt.Println(cli.Header("Services"))
-		for _, s := range result.Services {
-			fmt.Printf("  %s %s\n", cli.Success(""), s)
-		}
+		printStartedServices(result.Services)
 		fmt.Println()
 
 		// Show warnings from start
@@ -151,6 +149,18 @@ func startProject(mgr *project.Manager, projectPath string, verbose bool) error 
 	}
 
 	return nil
+}
+
+// printStartedServices lists the project's services with a check mark only for
+// the ones that run.
+func printStartedServices(services []project.ServiceStatus) {
+	for _, s := range services {
+		if s.IsRunning {
+			fmt.Printf("  %s %s\n", cli.Success(""), s.Name)
+		} else {
+			fmt.Printf("  %s %s (not running)\n", cli.Error(""), s.Name)
+		}
+	}
 }
 
 // promptComposeUp asks the user whether to start project-specific Docker containers

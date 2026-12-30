@@ -65,11 +65,14 @@ func openInBrowser(url string) error {
 // It regenerates the global compose file so the service is defined with the
 // current configuration (also covering a missing compose file), then starts only
 // that service. The web-UI services have no depends_on, so no databases are
-// dragged in and no full stack is brought up. The Docker daemon is never started
-// automatically: if it is not running, a clear, actionable error is returned.
+// dragged in and no full stack is brought up. Docker itself is started when it
+// is not running.
 func ensureGlobalServiceRunning(p *platform.Platform, service string) error {
 	if !dockerRunning() {
-		return fmt.Errorf("Docker is not running. Please start Docker first")
+		fmt.Println() // callers print "starting... " without a newline
+		if err := docker.NewDaemon().Ensure(); err != nil {
+			return err
+		}
 	}
 
 	composeGen := docker.NewComposeGenerator(p)
