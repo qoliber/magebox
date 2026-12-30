@@ -1085,8 +1085,9 @@ commands:
 	if err != nil {
 		cli.PrintWarning("Failed to start services: %v", err)
 	} else {
-		for _, svc := range startResult.Services {
-			fmt.Printf("  %s %s\n", cli.Success("✓"), svc)
+		printStartedServices(startResult.Services)
+		for _, e := range startResult.Errors {
+			cli.PrintError("%v", e)
 		}
 		for _, warn := range startResult.Warnings {
 			cli.PrintWarning("%s", warn)

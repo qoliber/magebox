@@ -554,3 +554,19 @@ func (p *Platform) IsMkcertInstalled() bool {
 func (p *Platform) IsDockerInstalled() bool {
 	return CommandExists("docker")
 }
+
+// CanRunSudo reports whether commands can run as root now: as root itself, or
+// through sudo without a password or with a terminal to ask for one.
+func CanRunSudo() bool {
+	if os.Geteuid() == 0 {
+		return true
+	}
+	if _, err := exec.LookPath("sudo"); err != nil {
+		return false
+	}
+	if exec.Command("sudo", "-n", "true").Run() == nil {
+		return true
+	}
+	info, err := os.Stdin.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}

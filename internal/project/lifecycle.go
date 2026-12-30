@@ -3,8 +3,8 @@ package project
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,6 +30,7 @@ type Manager struct {
 	composeGen     *docker.ComposeGenerator
 	hostsManager   *dns.HostsManager
 	phpDetector    *php.Detector
+	dockerDaemon   *docker.Daemon
 }
 
 // NewManager creates a new project manager
@@ -43,6 +44,7 @@ func NewManager(p *platform.Platform) *Manager {
 		composeGen:     docker.NewComposeGenerator(p),
 		hostsManager:   dns.NewHostsManager(p),
 		phpDetector:    php.NewDetector(p),
+		dockerDaemon:   docker.NewDaemon(),
 	}
 }
 
@@ -52,7 +54,7 @@ type StartResult struct {
 	ProjectPath      string
 	Domains          []string
 	PHPVersion       string
-	Services         []string
+	Services         []ServiceStatus // What the project uses, and whether it runs
 	Errors           []error
 	Warnings         []string
 	SystemINIInfo    string              // Instructions for system INI settings (if any)
@@ -108,6 +110,8 @@ func (m *Manager) Start(projectPath string) (*StartResult, error) {
 		return nil, fmt.Errorf("PHP-FPM process manager: %w", err)
 	}
 
+	fpmServing := true
+
 	// Check if project uses isolated PHP-FPM master
 	isolatedController := php.NewIsolatedFPMController(m.platform)
 
@@ -125,6 +129,7 @@ func (m *Manager) Start(projectPath string) (*StartResult, error) {
 		_, err := isolatedController.Enable(cfg.Name, projectPath, cfg.PHP, settings, &pmSettings)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("isolated PHP-FPM: %w", err))
+			fpmServing = false
 		}
 		result.Warnings = append(result.Warnings, "Using isolated PHP-FPM master")
 	} else {
@@ -163,6 +168,7 @@ func (m *Manager) Start(projectPath string) (*StartResult, error) {
 		fpmController := php.NewFPMController(m.platform, cfg.PHP)
 		if err := fpmController.EnsureServing(m.poolGenerator.GetSocketPath(cfg.Name, cfg.PHP)); err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("PHP-FPM: %w", err))
+			fpmServing = false
 		}
 	}
 
@@ -196,30 +202,17 @@ func (m *Manager) Start(projectPath string) (*StartResult, error) {
 		}
 	}
 
-	// Generate and start Docker services
-	if err := m.startDockerServices(cfg); err != nil {
-		result.Errors = append(result.Errors, fmt.Errorf("docker: %w", err))
-	}
-
-	// Create database if needed
-	if err := m.ensureDatabase(cfg); err != nil {
-		result.Warnings = append(result.Warnings, fmt.Sprintf("Database: %v", err))
-	}
-
-	// Flush Redis cache on start (clean slate)
-	if cfg.Services.HasRedis() {
-		if err := m.flushRedis(); err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("Redis flush: %v", err))
-		}
-	}
+	dockerServices := m.startDocker(cfg, result)
 
 	// Generate/update Magento env.php if it's a Magento project
 	if err := m.ensureEnvPHP(projectPath, cfg); err != nil {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("env.php: %v", err))
 	}
 
-	// Collect started services
-	result.Services = m.getStartedServices(cfg)
+	result.Services = append([]ServiceStatus{
+		{Name: fmt.Sprintf("PHP-FPM %s", cfg.PHP), IsRunning: fpmServing},
+		{Name: "Nginx", IsRunning: nginxController.IsRunning()},
+	}, dockerServices...)
 
 	return result, nil
 }
@@ -428,6 +421,56 @@ func (m *Manager) generateSSLCerts(cfg *config.Config) error {
 	return nil
 }
 
+// startDocker brings up the project's Docker services, starting Docker itself
+// when it is not running, and returns which of them run. Problems are added to
+// the result.
+func (m *Manager) startDocker(cfg *config.Config, result *StartResult) []ServiceStatus {
+	if testmode.SkipDocker() {
+		statuses := dockerServiceStatuses(cfg, nil)
+		for i := range statuses {
+			statuses[i].Name += " (test mode)"
+		}
+		return statuses
+	}
+
+	// Without a daemon every later step fails too; report only the cause
+	if err := m.dockerDaemon.Ensure(); err != nil {
+		result.Errors = append(result.Errors, err)
+		return dockerServiceStatuses(cfg, nil)
+	}
+
+	upErr := m.startDockerServices(cfg)
+	if upErr != nil {
+		result.Errors = append(result.Errors, fmt.Errorf("docker: %w", upErr))
+	}
+
+	// Create database if needed
+	if err := m.ensureDatabase(cfg); err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("Database: %v", err))
+	}
+
+	// Flush Redis cache on start (clean slate)
+	if cfg.Services.HasRedis() {
+		if err := m.flushRedis(); err != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("Redis flush: %v", err))
+		}
+	}
+
+	running, err := docker.NewDockerController(m.composeGen.ComposeFilePath()).GetRunningServices()
+	if err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("Docker service status: %v", err))
+	}
+	statuses := dockerServiceStatuses(cfg, running)
+	if upErr == nil && err == nil {
+		for _, svc := range statuses {
+			if !svc.IsRunning {
+				result.Errors = append(result.Errors, fmt.Errorf("%s stopped right after it was started", svc.Name))
+			}
+		}
+	}
+	return statuses
+}
+
 // startDockerServices starts Docker services needed by the project
 func (m *Manager) startDockerServices(cfg *config.Config) error {
 	// Skip in test mode
@@ -447,34 +490,43 @@ func (m *Manager) startDockerServices(cfg *config.Config) error {
 	// Services summary instead of also touching containers owned by other
 	// projects in the shared compose file.
 	dockerController := docker.NewDockerController(m.composeGen.ComposeFilePath())
-	return dockerController.UpServices(projectComposeServiceNames(cfg))
+	var names []string
+	for _, svc := range projectComposeServices(cfg) {
+		names = append(names, svc.name)
+	}
+	return dockerController.UpServices(names)
 }
 
-// projectComposeServiceNames returns the docker-compose service names that
-// belong to this project, matching the naming used in the global compose file.
-func projectComposeServiceNames(cfg *config.Config) []string {
-	var names []string
+// composeService is a Docker service a project uses.
+type composeService struct {
+	name  string // service name in the global compose file
+	label string // name shown to the user
+}
+
+// projectComposeServices returns the Docker services that belong to this
+// project, with names matching the global compose file.
+func projectComposeServices(cfg *config.Config) []composeService {
+	var services []composeService
 	if db, _ := cfg.Services.Database(); db != nil {
-		names = append(names, db.ServiceName())
+		services = append(services, composeService{db.ServiceName(), db.Label()})
 	}
 	if cfg.Services.HasCacheService() {
-		names = append(names, cfg.Services.GetCacheServiceName())
+		services = append(services, composeService{cfg.Services.GetCacheServiceName(), cfg.Services.GetCacheServiceDisplayName()})
 	}
 	if cfg.Services.HasOpenSearch() {
-		names = append(names, "opensearch")
+		services = append(services, composeService{"opensearch", fmt.Sprintf("OpenSearch %s", cfg.Services.OpenSearch.Version)})
 	}
 	if cfg.Services.HasElasticsearch() {
-		names = append(names, "elasticsearch")
+		services = append(services, composeService{"elasticsearch", fmt.Sprintf("Elasticsearch %s", cfg.Services.Elasticsearch.Version)})
 	}
 	if cfg.Services.HasRabbitMQ() {
-		names = append(names, "rabbitmq")
+		services = append(services, composeService{"rabbitmq", "RabbitMQ"})
 	}
 	if cfg.Services.HasVarnish() {
-		names = append(names, "varnish")
+		services = append(services, composeService{"varnish", "Varnish"})
 	}
-	// Mailpit is always started for local-dev safety, matching getStartedServices.
-	names = append(names, "mailpit")
-	return names
+	// Mailpit is always started for local-dev safety
+	return append(services, composeService{"mailpit", "Mailpit"})
 }
 
 // collectAllProjectConfigs gathers configs from all registered projects
@@ -578,7 +630,7 @@ func (m *Manager) ensurePHPDatabaseExtension(projectPath string, cfg *config.Con
 
 	mgr := php.NewExtensionManager(m.platform)
 	installCmd := mgr.InstallCommand(ext.install, cfg.PHP)
-	if !canRunSudo() {
+	if !platform.CanRunSudo() {
 		return fmt.Sprintf("PHP %s lacks %s, which %s needs. Install it with: %s", cfg.PHP, ext.module, ext.reason, installCmd), nil
 	}
 	if errs := mgr.Install([]string{ext.install}, cfg.PHP); len(errs) > 0 {
@@ -588,22 +640,6 @@ func (m *Manager) ensurePHPDatabaseExtension(projectPath string, cfg *config.Con
 		return "", fmt.Errorf("PHP %s still lacks %s, install it with: %s", cfg.PHP, ext.module, installCmd)
 	}
 	return fmt.Sprintf("Installed %s for PHP %s", ext.module, cfg.PHP), nil
-}
-
-// canRunSudo reports whether packages can be installed now: as root, or
-// through sudo without a password or with a terminal to ask for one.
-func canRunSudo() bool {
-	if os.Geteuid() == 0 {
-		return true
-	}
-	if _, err := exec.LookPath("sudo"); err != nil {
-		return false
-	}
-	if exec.Command("sudo", "-n", "true").Run() == nil {
-		return true
-	}
-	info, err := os.Stdin.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
 // ensureDatabase creates the database if it doesn't exist
@@ -631,32 +667,17 @@ func (m *Manager) ensureDatabase(cfg *config.Config) error {
 	return err
 }
 
-// getStartedServices returns a list of started service names
-func (m *Manager) getStartedServices(cfg *config.Config) []string {
-	services := []string{
-		fmt.Sprintf("PHP-FPM %s", cfg.PHP),
-		"Nginx",
+// dockerServiceStatuses reports for each Docker service of the project whether
+// its container is in the given list of running compose services.
+func dockerServiceStatuses(cfg *config.Config, running []string) []ServiceStatus {
+	var statuses []ServiceStatus
+	for _, svc := range projectComposeServices(cfg) {
+		statuses = append(statuses, ServiceStatus{
+			Name:      svc.label,
+			IsRunning: slices.Contains(running, svc.name),
+		})
 	}
-
-	if db, _ := cfg.Services.Database(); db != nil {
-		services = append(services, db.Label())
-	}
-	if cfg.Services.HasRedis() {
-		services = append(services, "Redis")
-	}
-	if cfg.Services.HasOpenSearch() {
-		services = append(services, fmt.Sprintf("OpenSearch %s", cfg.Services.OpenSearch.Version))
-	}
-	if cfg.Services.HasElasticsearch() {
-		services = append(services, fmt.Sprintf("Elasticsearch %s", cfg.Services.Elasticsearch.Version))
-	}
-	if cfg.Services.HasRabbitMQ() {
-		services = append(services, "RabbitMQ")
-	}
-	// Mailpit is always enabled for local dev safety
-	services = append(services, "Mailpit")
-
-	return services
+	return statuses
 }
 
 // ConfigPaths contains paths to generated configuration files

@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"qoliber/magebox/internal/cli"
+	"qoliber/magebox/internal/docker"
 	"qoliber/magebox/internal/platform"
 )
 
@@ -439,13 +440,17 @@ func runServiceRun(cmd *cobra.Command, args []string) error {
 
 	fmt.Println("MageBox service starting...")
 
-	// Wait for Docker to be ready (it may still be starting after boot)
-	fmt.Print("  Waiting for Docker... ")
-	if err := waitForDocker(); err != nil {
-		fmt.Println("failed: " + err.Error())
-		return fmt.Errorf("docker not available: %w", err)
+	// Start Docker when it is not running. When MageBox cannot (no sudo without
+	// a terminal), it may still be starting by itself after boot: wait for it.
+	if err := docker.NewDaemon().Ensure(); err != nil {
+		fmt.Printf("  %v\n", err)
+		fmt.Print("  Waiting for Docker... ")
+		if err := waitForDocker(); err != nil {
+			fmt.Println("failed: " + err.Error())
+			return fmt.Errorf("docker not available: %w", err)
+		}
+		fmt.Println("ready")
 	}
-	fmt.Println("ready")
 
 	// Run magebox global start
 	fmt.Println("  Starting global services...")

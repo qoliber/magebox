@@ -61,11 +61,15 @@ magebox start --all    # Start all discovered projects
 This command:
 1. Generates PHP-FPM pool configuration
 2. Generates Nginx vhost configuration
-3. Starts required Docker services
+3. Starts Docker if it is not running, then the required Docker services
 4. Updates DNS (if hosts mode)
 5. Generates SSL certificates (if needed)
 6. Reloads Nginx
 7. Prompts to start custom Docker containers (if `compose_file` is configured)
+
+**Docker autostart:** when Docker does not answer, MageBox starts the provider your active Docker context (or `DOCKER_HOST`) points at and waits up to 90 seconds for it: OrbStack, Docker Desktop, Colima, Rancher Desktop or Lima on macOS, and the Docker service or Docker Desktop on Linux (the system service needs sudo). It never starts another provider that happens to be installed, and does not try to start a remote Docker host. All commands that start Docker services do the same: `magebox open`, `magebox restart`, `magebox global start`, `magebox bootstrap` and the web UI `open` commands.
+
+The Services list shows a check mark only for services that actually run.
 
 **Options:**
 - `--all` - Start all discovered MageBox projects at once
@@ -1088,7 +1092,7 @@ Open Elasticvue in the default browser.
 magebox elasticvue open
 ```
 
-Requires Elasticvue to be enabled (otherwise it tells you to run `magebox elasticvue enable`). If it is enabled but the container is stopped, it starts the container first and then opens the browser. Returns a clear message if Docker itself is not running.
+Requires Elasticvue to be enabled (otherwise it tells you to run `magebox elasticvue enable`). If it is enabled but the container is stopped, it starts the container first and then opens the browser. Docker itself is [started too](#magebox-start) if it is not running.
 
 ## Mailpit Commands
 
@@ -1100,7 +1104,7 @@ Open the Mailpit email testing UI in the default browser.
 magebox mailpit open
 ```
 
-Reads the actual port from the running container via `docker port`. Falls back to port 8025 if the container is not running. If the Mailpit container is stopped, it is started automatically before the browser opens (Mailpit is always enabled). Returns a clear message if Docker itself is not running.
+Reads the actual port from the running container via `docker port`. Falls back to port 8025 if the container is not running. If the Mailpit container is stopped, it is started automatically before the browser opens (Mailpit is always enabled). Docker itself is [started too](#magebox-start) if it is not running.
 
 ---
 
@@ -1166,7 +1170,7 @@ Open phpMyAdmin in the default browser.
 magebox phpmyadmin open
 ```
 
-Requires phpMyAdmin to be enabled (otherwise it tells you to run `magebox phpmyadmin enable`). If it is enabled but the container is stopped, it starts the container first and then opens the browser. Returns a clear message if Docker itself is not running.
+Requires phpMyAdmin to be enabled (otherwise it tells you to run `magebox phpmyadmin enable`). If it is enabled but the container is stopped, it starts the container first and then opens the browser. Docker itself is [started too](#magebox-start) if it is not running.
 
 Run inside a project, it opens that project's database on the server that matches the project's MySQL or MariaDB version. phpMyAdmin does not support PostgreSQL; in a PostgreSQL project it opens the start page and prints the host, port and credentials to use with a PostgreSQL client instead. If the phpMyAdmin container does not know that database server yet, for example because it was created before the project was started, it is recreated first. Outside a project it opens the start page.
 
@@ -1295,7 +1299,7 @@ Start global services.
 magebox global start
 ```
 
-Starts Nginx and Docker services.
+Starts Nginx and Docker services, and [Docker itself](#magebox-start) if it is not running.
 
 On macOS it also loads the port forwarding LaunchDaemon again, so ports 80 and 443 are forwarded to Nginx (8080/8443) after a previous `magebox global stop`. Loading the daemon requires sudo, so you may be prompted for your password.
 

@@ -239,7 +239,7 @@ func runCheck(cmd *cobra.Command, args []string) error {
 		results = append(results, checkResult{
 			name:    "Docker",
 			status:  "error",
-			message: "Not running - start Docker Desktop",
+			message: "Not running - 'magebox start' starts it",
 		})
 		printCheckResult(results[len(results)-1])
 	} else {

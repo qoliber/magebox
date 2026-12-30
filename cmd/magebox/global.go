@@ -58,10 +58,9 @@ func runGlobalStart(cmd *cobra.Command, args []string) error {
 	cli.PrintTitle("Starting Global Services")
 	fmt.Println()
 
-	// Check Docker is running
-	dockerCmd := exec.Command("docker", "info")
-	if dockerCmd.Run() != nil {
-		cli.PrintError("Docker is not running. Please start Docker first.")
+	// Start Docker itself when it is not running
+	if err := docker.NewDaemon().Ensure(); err != nil {
+		cli.PrintError("%v", err)
 		return nil
 	}
 
